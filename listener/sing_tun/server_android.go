@@ -47,6 +47,12 @@ func getPackageManager() (tun.PackageManager, error) {
 }
 
 func (l *Listener) buildAndroidRules(tunOptions *tun.Options) error {
+	// The rules only turn include-package / exclude-package into uids. Reading the package
+	// list needs root (/data/system/packages.xml), so a kernel run by an app with a VpnService
+	// fd must not require it when no package rule asks for it.
+	if len(tunOptions.IncludePackage) == 0 && len(tunOptions.ExcludePackage) == 0 {
+		return nil
+	}
 	packageManager, err := getPackageManager()
 	if err != nil {
 		return err

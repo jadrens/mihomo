@@ -279,10 +279,10 @@ type RawTun struct {
 	AutoRoute           bool       `yaml:"auto-route" json:"auto-route"`
 	AutoDetectInterface bool       `yaml:"auto-detect-interface" json:"auto-detect-interface"`
 
-	MTU        uint32 `yaml:"mtu" json:"mtu,omitempty"`
-	GSO        bool   `yaml:"gso" json:"gso,omitempty"`
-	GSOMaxSize uint32 `yaml:"gso-max-size" json:"gso-max-size,omitempty"`
-	//Inet4Address           []netip.Prefix `yaml:"inet4-address" json:"inet4-address,omitempty"`
+	MTU                                   uint32         `yaml:"mtu" json:"mtu,omitempty"`
+	GSO                                   bool           `yaml:"gso" json:"gso,omitempty"`
+	GSOMaxSize                            uint32         `yaml:"gso-max-size" json:"gso-max-size,omitempty"`
+	Inet4Address                          []netip.Prefix `yaml:"inet4-address" json:"inet4-address,omitempty"`
 	Inet6Address                          []netip.Prefix `yaml:"inet6-address" json:"inet6-address,omitempty"`
 	IPRoute2TableIndex                    int            `yaml:"iproute2-table-index" json:"iproute2-table-index,omitempty"`
 	IPRoute2RuleIndex                     int            `yaml:"iproute2-rule-index" json:"iproute2-rule-index,omitempty"`
@@ -1685,11 +1685,35 @@ func parseIPV6(rawCfg *RawConfig) {
 }
 
 func parseTun(rawTun RawTun, dns *DNS, general *General) error {
-	tunAddressPrefix := dns.FakeIPRange
-	if !tunAddressPrefix.IsValid() {
-		tunAddressPrefix = netip.MustParsePrefix("198.18.0.1/16")
+	inet4Address := rawTun.Inet4Address
+	if len(inet4Address) == 0 {
+		tunAddressPrefix := dns.FakeIPRange
+		if !tunAddressPrefix.IsValid() {
+			tunAddressPrefix = netip.MustParsePrefix("198.18.0.1/16")
+		}
+		inet4Address = []netip.Prefix{netip.PrefixFrom(tunAddressPrefix.Addr(), 30)}
 	}
-	tunAddressPrefix = netip.PrefixFrom(tunAddressPrefix.Addr(), 30)
+	for _, prefix := range rawTun.Inet4Address {
+		if !prefix.Addr().Is4() {
+			return fmt.Errorf("tun.inet4-address must be IPv4 prefixes: %s", prefix)
+		}
+		// sing-tun uses the next address as the linux route gateway, system stack NAT address and DNS server;
+		// the kernel rejects a broadcast gateway (EINVAL), so both addresses must be hosts of the prefix
+		if prefix.Bits() > 30 {
+			return fmt.Errorf("tun.inet4-address %s: prefix must be /30 or larger", prefix)
+		}
+		if !prefix.Contains(prefix.Addr().Prev()) || !prefix.Contains(prefix.Addr().Next().Next()) {
+			return fmt.Errorf("tun.inet4-address %s: the address and the next one must both be host addresses (not network or broadcast), e.g. %s",
+				prefix, netip.PrefixFrom(prefix.Masked().Addr().Next(), prefix.Bits()))
+		}
+		// fake-ip pool never allocates the first four addresses of its range
+		if pool := dns.FakeIPPool; pool != nil && prefix.Overlaps(pool.IPNet()) {
+			reserved := netip.PrefixFrom(pool.IPNet().Masked().Addr(), 30)
+			if prefix.Bits() < 30 || !reserved.Contains(prefix.Addr()) {
+				return fmt.Errorf("tun.inet4-address %s overlaps dns.fake-ip-range %s", prefix, pool.IPNet())
+			}
+		}
+	}
 
 	general.Tun = LC.Tun{
 		Enable:              rawTun.Enable,
@@ -1703,7 +1727,7 @@ func parseTun(rawTun RawTun, dns *DNS, general *General) error {
 		MTU:                                   rawTun.MTU,
 		GSO:                                   rawTun.GSO,
 		GSOMaxSize:                            rawTun.GSOMaxSize,
-		Inet4Address:                          []netip.Prefix{tunAddressPrefix},
+		Inet4Address:                          inet4Address,
 		Inet6Address:                          rawTun.Inet6Address,
 		IPRoute2TableIndex:                    rawTun.IPRoute2TableIndex,
 		IPRoute2RuleIndex:                     rawTun.IPRoute2RuleIndex,
