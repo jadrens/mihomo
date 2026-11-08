@@ -36,32 +36,51 @@ type Hysteria2 struct {
 	client *hysteria2.Client
 }
 
+// HopNoReplyOptions: with port hopping (ports), hop right away when packets
+// keep going out but nothing comes back, instead of waiting for hop-interval.
+type HopNoReplyOptions struct {
+	Timeout int    `proxy:"timeout,omitempty"` // ms without any reply; 0 = disabled
+	Packets uint64 `proxy:"packets,omitempty"` // min packets sent meanwhile; 0 = default 3
+}
+
+// HopPreferOptions: with port hopping (ports), prefer one "home" port such as
+// 443: connections start and stay there (no interval hopping) and only move to
+// ports when it stops answering, then retry it after retry seconds, doubling up
+// to retry-max seconds while it keeps failing.
+type HopPreferOptions struct {
+	Port     uint16 `proxy:"port,omitempty"`      // 0 = disabled
+	Retry    int    `proxy:"retry,omitempty"`     // seconds; default 300
+	RetryMax int    `proxy:"retry-max,omitempty"` // seconds; default 3600
+}
+
 type Hysteria2Option struct {
 	BasicOption
-	Name              string     `proxy:"name"`
-	Server            string     `proxy:"server"`
-	Port              int        `proxy:"port,omitempty"`
-	Ports             string     `proxy:"ports,omitempty"`
-	HopInterval       string     `proxy:"hop-interval,omitempty"`
-	Up                string     `proxy:"up,omitempty"`
-	Down              string     `proxy:"down,omitempty"`
-	Password          string     `proxy:"password,omitempty"`
-	Obfs              string     `proxy:"obfs,omitempty"`
-	ObfsPassword      string     `proxy:"obfs-password,omitempty"`
-	ObfsMinPacketSize int        `proxy:"obfs-min-packet-size,omitempty"`
-	ObfsMaxPacketSize int        `proxy:"obfs-max-packet-size,omitempty"`
-	SNI               string     `proxy:"sni,omitempty"`
-	ECHOpts           ECHOptions `proxy:"ech-opts,omitempty"`
-	SkipCertVerify    bool       `proxy:"skip-cert-verify,omitempty"`
-	NameCertVerify    string     `proxy:"name-cert-verify,omitempty"`
-	Fingerprint       string     `proxy:"fingerprint,omitempty"`
-	Certificate       string     `proxy:"certificate,omitempty"`
-	PrivateKey        string     `proxy:"private-key,omitempty"`
-	ALPN              []string   `proxy:"alpn,omitempty"`
-	CWND              int        `proxy:"cwnd,omitempty"`
-	BBRProfile        string     `proxy:"bbr-profile,omitempty"`
-	UdpMTU            int        `proxy:"udp-mtu,omitempty"`
-	HandshakeTimeout  int        `proxy:"handshake-timeout,omitempty"`
+	Name              string            `proxy:"name"`
+	Server            string            `proxy:"server"`
+	Port              int               `proxy:"port,omitempty"`
+	Ports             string            `proxy:"ports,omitempty"`
+	HopInterval       string            `proxy:"hop-interval,omitempty"`
+	HopNoReply        HopNoReplyOptions `proxy:"hop-no-reply,omitempty"`
+	HopPrefer         HopPreferOptions  `proxy:"hop-prefer,omitempty"`
+	Up                string            `proxy:"up,omitempty"`
+	Down              string            `proxy:"down,omitempty"`
+	Password          string            `proxy:"password,omitempty"`
+	Obfs              string            `proxy:"obfs,omitempty"`
+	ObfsPassword      string            `proxy:"obfs-password,omitempty"`
+	ObfsMinPacketSize int               `proxy:"obfs-min-packet-size,omitempty"`
+	ObfsMaxPacketSize int               `proxy:"obfs-max-packet-size,omitempty"`
+	SNI               string            `proxy:"sni,omitempty"`
+	ECHOpts           ECHOptions        `proxy:"ech-opts,omitempty"`
+	SkipCertVerify    bool              `proxy:"skip-cert-verify,omitempty"`
+	NameCertVerify    string            `proxy:"name-cert-verify,omitempty"`
+	Fingerprint       string            `proxy:"fingerprint,omitempty"`
+	Certificate       string            `proxy:"certificate,omitempty"`
+	PrivateKey        string            `proxy:"private-key,omitempty"`
+	ALPN              []string          `proxy:"alpn,omitempty"`
+	CWND              int               `proxy:"cwnd,omitempty"`
+	BBRProfile        string            `proxy:"bbr-profile,omitempty"`
+	UdpMTU            int               `proxy:"udp-mtu,omitempty"`
+	HandshakeTimeout  int               `proxy:"handshake-timeout,omitempty"`
 
 	RealmOpts Hysteria2RealmOption `proxy:"realm-opts,omitempty"`
 
@@ -261,6 +280,15 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			clientOptions.HopInterval = time.Duration(start) * time.Second
 			clientOptions.HopIntervalMax = time.Duration(end) * time.Second
 			clientOptions.ServerPorts = serverPorts
+			if option.HopNoReply.Timeout > 0 {
+				clientOptions.HopNoReplyTimeout = time.Duration(option.HopNoReply.Timeout) * time.Millisecond
+				clientOptions.HopNoReplyPackets = option.HopNoReply.Packets
+			}
+			if option.HopPrefer.Port != 0 {
+				clientOptions.HopPreferPort = option.HopPrefer.Port
+				clientOptions.HopPreferRetry = time.Duration(option.HopPrefer.Retry) * time.Second
+				clientOptions.HopPreferRetryMax = time.Duration(option.HopPrefer.RetryMax) * time.Second
+			}
 		}
 	}
 	if option.Port == 0 && len(serverPorts) == 0 {

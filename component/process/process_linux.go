@@ -17,6 +17,8 @@ import (
 	"unicode"
 	"unsafe"
 
+	C "github.com/metacubex/mihomo/constant"
+
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -68,7 +70,11 @@ func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string
 		// on Android (especially recent releases), netlink INET_DIAG can fail or return UID 0 / empty process info for some apps
 		// so trying fallback to resolve /proc/net/{tcp,tcp6,udp,udp6}
 		if err != nil {
+			netlinkErr := err
 			uid, inode, err = resolveSocketByProcFS(network, ip, srcPort)
+			if err != nil {
+				err = fmt.Errorf("netlink: %w; procfs: %v", netlinkErr, err)
+			}
 		} else if uid == 0 {
 			pUID, pInode, pErr := resolveSocketByProcFS(network, ip, srcPort)
 			if pErr == nil && pUID != 0 {
@@ -78,6 +84,15 @@ func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string
 	}
 	if err != nil {
 		return 0, "", err
+	}
+	if runtime.GOOS == "android" {
+		// Android apps are identified by their uid, so the package name is enough and the
+		// costly /proc/<pid>/fd scan below is only needed for uids without a package.
+		if resolver := DefaultPackageNameResolver; resolver != nil {
+			if pkg, err := resolver(&C.Metadata{Uid: uid}); err == nil && pkg != "" {
+				return uid, pkg, nil
+			}
+		}
 	}
 	pp, err := resolveProcessNameByProcSearch(inode, uid)
 	if runtime.GOOS == "android" {
@@ -91,15 +106,25 @@ func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string
 }
 
 func resolveSocketByNetlink(network string, ip netip.Addr, srcPort int) (uid uint32, inode uint32, err error) {
+	ip = ip.Unmap()
+	if !ip.Is4() {
+		return resolveSocketByNetlinkFamily(network, unix.AF_INET6, ip, srcPort)
+	}
+	uid, inode, err = resolveSocketByNetlinkFamily(network, unix.AF_INET, ip, srcPort)
+	if err == ErrNotFound {
+		// sock_diag dumps are filtered by family, and an IPv4 connection made from a dual-stack
+		// AF_INET6 socket (every Java socket on Android, Go/Java/Node listeners on Linux) only
+		// shows up there, with a v4-mapped address.
+		uid, inode, err = resolveSocketByNetlinkFamily(network, unix.AF_INET6, netip.AddrFrom16(ip.As16()), srcPort)
+	}
+	return
+}
+
+func resolveSocketByNetlinkFamily(network string, family byte, ip netip.Addr, srcPort int) (uid uint32, inode uint32, err error) {
 	request := &inetDiagRequest{
+		Family: family,
 		States: 0xffffffff,
 		Cookie: [2]uint32{0xffffffff, 0xffffffff},
-	}
-
-	if ip.Is4() {
-		request.Family = unix.AF_INET
-	} else {
-		request.Family = unix.AF_INET6
 	}
 
 	if strings.HasPrefix(network, "tcp") {
