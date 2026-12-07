@@ -243,9 +243,10 @@ func parseECHClientHello(record []byte) (*ParsedECHClientHello, error) {
 			}
 			ch.sni = sni
 		case echExtEncryptedCH:
-			if ch.echExtIdx == -1 {
-				ch.echExtIdx = idx
+			if ch.echExtIdx != -1 {
+				return nil, errors.New("duplicate ECH extension")
 			}
+			ch.echExtIdx = idx
 		case echExtSupportedVersions:
 			if parseECHSupportedVersionsTLS13(data) {
 				ch.offersTLS13 = true
@@ -280,10 +281,10 @@ func (ch *ParsedECHClientHello) serializeWithECHOffset() ([]byte, int, error) {
 		extLen += 4 + len(ext.data)
 	}
 	bodyLen := 2 + 32 + 1 + len(ch.sessionID) + 2 + len(ch.cipherSuites) + 1 + len(ch.compression) + 2 + extLen
-	if bodyLen > 16384 {
+	recLen := 4 + bodyLen
+	if recLen > 16384 {
 		return nil, -1, errors.New("ClientHello too large for single TLS record")
 	}
-	recLen := 4 + bodyLen
 	out := make([]byte, 5+recLen)
 	out[0] = 0x16
 	out[1] = ch.recordVer[0]
@@ -342,11 +343,12 @@ func parseECHSNIExtension(data []byte) (string, error) {
 		return "", errors.New("short SNI extension")
 	}
 	listLen := int(binary.BigEndian.Uint16(data[0:2]))
-	if 2+listLen != len(data) {
+	if listLen == 0 || 2+listLen != len(data) {
 		return "", errors.New("SNI list length mismatch")
 	}
 	pos := 2
 	var host string
+	var hasHostName bool
 	for pos < len(data) {
 		if pos+3 > len(data) {
 			return "", errors.New("truncated SNI entry")
@@ -358,9 +360,16 @@ func parseECHSNIExtension(data []byte) (string, error) {
 			return "", errors.New("truncated SNI hostname")
 		}
 		if nameType == 0 {
+			if hasHostName || nameLen == 0 {
+				return "", errors.New("invalid or duplicate SNI hostname")
+			}
+			hasHostName = true
 			host = string(data[pos : pos+nameLen])
 		}
 		pos += nameLen
+	}
+	if !hasHostName || host == "" {
+		return "", errors.New("missing SNI hostname")
 	}
 	return host, nil
 }
@@ -440,15 +449,33 @@ func InspectFirstWriteParsed(data []byte) (verdict int, recLen int, parsed *Pars
 }
 
 var (
-	echPrefixFakeIPv4 = netip.MustParsePrefix("198.18.0.0/15")
-	echPrefixFakeIPv6 = netip.MustParsePrefix("fc00::/7")
+	echPrefixFakeIPv4  = netip.MustParsePrefix("198.18.0.0/15")
+	echPrefixFakeIPv6  = netip.MustParsePrefix("fc00::/7")
+	echPrefixXrayFake6 = netip.MustParsePrefix("2001:2::/48")
 )
 
 func isForbiddenECHIP(addr netip.Addr) bool {
-	if !addr.IsValid() || addr.IsUnspecified() || addr.IsMulticast() {
+	if !addr.IsValid() || addr.Is4In6() || addr.Zone() != "" {
 		return true
 	}
-	return echPrefixFakeIPv4.Contains(addr) || echPrefixFakeIPv6.Contains(addr)
+	addr = addr.Unmap().WithZone("")
+	if addr.IsUnspecified() || addr.IsMulticast() {
+		return true
+	}
+	return echPrefixFakeIPv4.Contains(addr) || echPrefixFakeIPv6.Contains(addr) || echPrefixXrayFake6.Contains(addr)
+}
+
+func validateCoverSNI(coverSNI string) error {
+	if len(coverSNI) == 0 || len(coverSNI) > 255 {
+		return errors.New("invalid cover SNI length")
+	}
+	if strings.ContainsAny(coverSNI, "\r\n\t /\\[]%") {
+		return errors.New("invalid characters in cover SNI")
+	}
+	if _, err := netip.ParseAddr(coverSNI); err == nil {
+		return errors.New("cover SNI must not be an IP literal")
+	}
+	return nil
 }
 
 func validateECHTarget(target ECHSpliceTarget) error {
@@ -457,19 +484,23 @@ func validateECHTarget(target ECHSpliceTarget) error {
 	}
 	switch target.AddrType {
 	case ECHAtypIPv4:
-		if !target.IP.Is4() || isForbiddenECHIP(target.IP) {
+		if !target.IP.Is4() || target.IP.Is4In6() || target.IP.Zone() != "" || isForbiddenECHIP(target.IP) {
 			return fmt.Errorf("disallowed ECH-Splice IP %v", target.IP)
 		}
 	case ECHAtypIPv6:
-		if !target.IP.Is6() || isForbiddenECHIP(target.IP) {
+		if !target.IP.Is6() || target.IP.Is4In6() || target.IP.Zone() != "" || isForbiddenECHIP(target.IP) {
 			return fmt.Errorf("disallowed ECH-Splice IP %v", target.IP)
 		}
 	case ECHAtypDomain:
 		if len(target.Domain) == 0 || len(target.Domain) > 255 {
 			return errors.New("invalid ECH-Splice domain length")
 		}
-		if strings.ContainsAny(target.Domain, "\r\n\t /\\") {
+		if strings.ContainsAny(target.Domain, "\r\n\t /\\[]%") {
 			return errors.New("invalid characters in ECH-Splice domain")
+		}
+		norm := strings.ToLower(strings.TrimSuffix(target.Domain, "."))
+		if norm == "v1.mux.cool" || norm == "v1.rvs.cool" {
+			return fmt.Errorf("disallowed internal ECH-Splice domain %q", target.Domain)
 		}
 		if addr, err := netip.ParseAddr(target.Domain); err == nil && isForbiddenECHIP(addr) {
 			return fmt.Errorf("disallowed ECH-Splice target IP string %q", target.Domain)
@@ -533,8 +564,11 @@ func MaskECHClientHello(orig []byte, serverPub *ecdh.PublicKey, secret, coverSNI
 // MaskECHClientHelloParsed serializes a masked outer ClientHello from an already-parsed ClientHello
 // using a precomputed secret salt.
 func MaskECHClientHelloParsed(chIn *ParsedECHClientHello, serverPub *ecdh.PublicKey, salt []byte, coverSNI string, target ECHSpliceTarget, now time.Time) ([]byte, error) {
-	if chIn == nil || serverPub == nil || len(salt) == 0 || coverSNI == "" {
+	if chIn == nil || serverPub == nil || len(salt) == 0 {
 		return nil, errors.New("invalid ECH-Splice mask parameters")
+	}
+	if err := validateCoverSNI(coverSNI); err != nil {
+		return nil, err
 	}
 	if err := validateECHTarget(target); err != nil {
 		return nil, err
@@ -679,40 +713,11 @@ const (
 	SHTLS13
 	SHHRR
 	SHNonTLS13
+	SHAlert
 )
 
-// ClassifyServerHello distinguishes TLS 1.3 ServerHello, RFC 8446 HelloRetryRequest,
-// non-TLS1.3/Alert responses, and incomplete records.
-func ClassifyServerHello(data []byte) ServerHelloKind {
-	if len(data) == 0 {
-		return SHIncomplete
-	}
-	if data[0] != 0x16 {
-		return SHNonTLS13
-	}
-	if len(data) < 5 {
-		return SHIncomplete
-	}
-	if data[1] != 0x03 || data[2] < 0x01 || data[2] > 0x04 {
-		return SHNonTLS13
-	}
-	recLen := int(binary.BigEndian.Uint16(data[3:5]))
-	if recLen < 4 || recLen > 16384 {
-		return SHNonTLS13
-	}
-	if len(data) < 5+recLen {
-		return SHIncomplete
-	}
-	hs := data[5 : 5+recLen]
-	if hs[0] != 0x02 {
-		return SHNonTLS13
-	}
-	hsLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
-	if hsLen < 38 || 4+hsLen > len(hs) {
-		return SHNonTLS13
-	}
-	sh := hs[4 : 4+hsLen]
-	if sh[0] != 0x03 || sh[1] != 0x03 {
+func classifyServerHelloBody(sh []byte) ServerHelloKind {
+	if len(sh) < 38 || sh[0] != 0x03 || sh[1] != 0x03 {
 		return SHNonTLS13
 	}
 	if bytes.Equal(sh[2:34], hrrMagicRandom[:]) {
@@ -753,6 +758,79 @@ func ClassifyServerHello(data []byte) ServerHelloKind {
 		pos += l
 	}
 	return SHNonTLS13
+}
+
+// ClassifyServerHello distinguishes TLS 1.3 ServerHello, RFC 8446 HelloRetryRequest,
+// TLS Alerts, non-TLS1.3 responses, and incomplete fragmented records.
+func ClassifyServerHello(data []byte) ServerHelloKind {
+	if len(data) == 0 {
+		return SHIncomplete
+	}
+	if data[0] == 0x15 {
+		return SHAlert
+	}
+	if data[0] != 0x16 {
+		return SHNonTLS13
+	}
+
+	var hsBuf []byte
+	pos := 0
+	for pos < len(data) {
+		if data[pos] == 0x15 {
+			return SHAlert
+		}
+		if data[pos] != 0x16 {
+			return SHNonTLS13
+		}
+		if pos+5 > len(data) {
+			return SHIncomplete
+		}
+		if data[pos+1] != 0x03 || data[pos+2] < 0x01 || data[pos+2] > 0x04 {
+			return SHNonTLS13
+		}
+		recLen := int(binary.BigEndian.Uint16(data[pos+3 : pos+5]))
+		if recLen == 0 || recLen > 16384 {
+			return SHNonTLS13
+		}
+		if pos+5+recLen > len(data) {
+			return SHIncomplete
+		}
+		rec := data[pos+5 : pos+5+recLen]
+		pos += 5 + recLen
+
+		if hsBuf == nil {
+			if len(rec) >= 4 {
+				if rec[0] != 0x02 {
+					return SHNonTLS13
+				}
+				hsLen := int(rec[1])<<16 | int(rec[2])<<8 | int(rec[3])
+				if hsLen < 38 || 4+hsLen > 16384 {
+					return SHNonTLS13
+				}
+				if len(rec) >= 4+hsLen {
+					return classifyServerHelloBody(rec[4 : 4+hsLen])
+				}
+			}
+			hsBuf = make([]byte, 0, len(rec)+256)
+		}
+		if len(hsBuf)+len(rec) > 16384 {
+			return SHNonTLS13
+		}
+		hsBuf = append(hsBuf, rec...)
+		if hsBuf[0] != 0x02 {
+			return SHNonTLS13
+		}
+		if len(hsBuf) >= 4 {
+			hsLen := int(hsBuf[1])<<16 | int(hsBuf[2])<<8 | int(hsBuf[3])
+			if hsLen < 38 || 4+hsLen > 16384 {
+				return SHNonTLS13
+			}
+			if len(hsBuf) >= 4+hsLen {
+				return classifyServerHelloBody(hsBuf[4 : 4+hsLen])
+			}
+		}
+	}
+	return SHIncomplete
 }
 
 // IsTLS13ServerHello reports whether data holds a genuine TLS 1.3 ServerHello (not HRR).

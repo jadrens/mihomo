@@ -56,6 +56,8 @@ type Vless struct {
 	jlsConfig       *jls.Config
 	realityConfig   *tlsC.RealityConfig
 	nonTLS13        *echNonTLS13Cache
+	skipSplice      *echNonTLS13Cache
+	echCB           *echCircuitBreaker
 }
 
 type VlessOption struct {
@@ -401,6 +403,8 @@ func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
 // DialContext implements C.ProxyAdapter
 func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
 	if v.realityConfig != nil && v.realityConfig.EnableECHSplice && v.realityConfig.ECHSpliceSecret != "" &&
+		v.encryption == nil &&
+		isValidECHCoverSNI(v.option.ServerName) &&
 		metadata != nil && metadata.NetWork == C.TCP &&
 		(v.option.Network == "" || v.option.Network == "tcp") {
 		return v.dialECHSplice(ctx, metadata)
@@ -564,9 +568,11 @@ func NewVless(option VlessOption) (*Vless, error) {
 			RoutingMark:  option.RoutingMark,
 			Prefer:       option.IPVersion,
 		}),
-		client:   client,
-		option:   &option,
-		nonTLS13: newECHNonTLS13Cache(),
+		client:     client,
+		option:     &option,
+		nonTLS13:   newECHNonTLS13Cache(echNonTLS13TTL),
+		skipSplice: newECHNonTLS13Cache(echSkipSpliceTTL),
+		echCB:      newECHCircuitBreaker(),
 	}
 	v.dialer = option.NewDialer(v.DialOptions())
 

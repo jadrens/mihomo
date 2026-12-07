@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/gofrs/uuid/v5"
+	"github.com/metacubex/mihomo/common/buf"
 	"github.com/metacubex/mihomo/component/resolver"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
@@ -458,8 +459,8 @@ func TestVlessECHSpliceFlowAndDowngradeFallback(t *testing.T) {
 	if sc == nil {
 		t.Fatal("failed to unwrap *echSpliceConn")
 	}
-	if !sc.WriterReplaceable() || sc.Upstream() == nil || sc.ReaderReplaceable() {
-		t.Fatalf("pendingRead invariant failed: WriterReplaceable=%v Upstream=%v ReaderReplaceable=%v",
+	if sc.WriterReplaceable() || sc.Upstream() == nil || sc.ReaderReplaceable() {
+		t.Fatalf("pendingRead/postSH invariant failed: WriterReplaceable=%v Upstream=%v ReaderReplaceable=%v",
 			sc.WriterReplaceable(), sc.Upstream() != nil, sc.ReaderReplaceable())
 	}
 
@@ -468,11 +469,14 @@ func TestVlessECHSpliceFlowAndDowngradeFallback(t *testing.T) {
 	if err != nil || n == 0 {
 		t.Fatalf("Read ServerHello: %v", err)
 	}
-	if !sc.ReaderReplaceable() || !sc.WriterReplaceable() || sc.Upstream() == nil {
-		t.Fatalf("expected ReaderReplaceable/WriterReplaceable/Upstream ready after ServerHello drain")
+	if !sc.ReaderReplaceable() || sc.WriterReplaceable() || sc.Upstream() == nil {
+		t.Fatalf("expected ReaderReplaceable true, WriterReplaceable still awaiting postSH check")
 	}
 
 	_, _ = conn13.Write([]byte("app-data"))
+	if !sc.WriterReplaceable() {
+		t.Fatal("expected WriterReplaceable true after first post-SH uplink write")
+	}
 	n, err = conn13.Read(resp)
 	if err != nil || string(resp[:n]) != "ECHO:app-data" {
 		t.Fatalf("Read app-data got %q err=%v", string(resp[:n]), err)
@@ -505,8 +509,11 @@ func TestVlessECHSpliceFlowAndDowngradeFallback(t *testing.T) {
 	_ = conn12.Close()
 
 	key12 := echTargetCacheKey(tlsC.ECHSpliceTarget{AddrType: tlsC.ECHAtypDomain, Domain: "tls12only.example.com", Port: 443})
-	if !v.nonTLS13.has(key12, time.Now()) {
-		t.Fatalf("expected %s to be cached in nonTLS13 after 0-byte splice abort", key12)
+	if !v.skipSplice.has(key12, time.Now()) {
+		t.Fatalf("expected %s to be cached in skipSplice after 0-byte splice abort", key12)
+	}
+	if v.nonTLS13.has(key12, time.Now()) {
+		t.Fatalf("0-byte splice abort MUST NOT poison %s in nonTLS13", key12)
 	}
 
 	mu.Lock()
@@ -632,4 +639,146 @@ func TestVisionDisableXTLS(t *testing.T) {
 	if vc.WriterReplaceable() || vc.ReaderReplaceable() {
 		t.Fatal("Vision direct copy must stay disabled when DisableXTLS is called")
 	}
+}
+
+func TestMihomoECHSpliceRegressions(t *testing.T) {
+	// 1. WriteBuffer onto *vision.Conn with a 0-headroom buf.New() MUST NOT panic during echModeFallback.
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "vision-wb.test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	srv := gotls.Server(c2, &gotls.Config{
+		Certificates: []gotls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		MinVersion:   gotls.VersionTLS13,
+	})
+	cli := gotls.Client(c1, &gotls.Config{
+		ServerName:         "vision-wb.test",
+		InsecureSkipVerify: true,
+		MinVersion:         gotls.VersionTLS13,
+	})
+	go func() {
+		if err := srv.Handshake(); err != nil {
+			return
+		}
+		tmp := make([]byte, 256)
+		_, _ = srv.Read(tmp)
+	}()
+	if err := cli.Handshake(); err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	uid := uuid.Must(uuid.FromString("11111111-1111-1111-1111-111111111111"))
+	vc, err := vision.NewConn(cli, cli, uid)
+	if err != nil {
+		t.Fatalf("vision.NewConn: %v", err)
+	}
+	v, _ := newTestVlessWithECH(t, "127.0.0.1:443", "wb-secret")
+	sc := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "wb.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
+	sc.finishInit(vc, echModeFallback, nil)
+	zeroHeadroom := buf.New()
+	_, _ = zeroHeadroom.Write([]byte("payload-0-headroom"))
+	if err := sc.WriteBuffer(zeroHeadroom); err != nil {
+		t.Fatalf("WriteBuffer with 0-headroom on Vision fallback failed: %v", err)
+	}
+	_ = sc.Close()
+
+	// 2. Concurrent Close() + Upstream()/Replaceable() race test: Upstream() must stay non-nil once active != nil.
+	p1, p2 := net.Pipe()
+	defer p2.Close()
+	sc2 := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "race.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
+	sc2.finishInit(p1, echModeSpliced, nil)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			if sc2.Upstream() == nil {
+				t.Errorf("Upstream() returned nil after active was installed")
+				return
+			}
+			_ = sc2.ReaderReplaceable()
+			_ = sc2.WriterReplaceable()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(time.Millisecond)
+		_ = sc2.Close()
+	}()
+	wg.Wait()
+
+	// 3. Post-SH fatal alert circuit breaker test.
+	scCB := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "cb.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
+	b1, b2 := net.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, b2) }()
+	scCB.finishInit(b1, echModeSpliced, nil)
+	_, _ = scCB.Write([]byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01, 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 20})
+	_ = scCB.Close()
+	_ = b2.Close()
+
+	scCB2 := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "cb2.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
+	c3, c4 := net.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, c4) }()
+	scCB2.finishInit(c3, echModeSpliced, nil)
+	_, _ = scCB2.Write([]byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 20})
+	_ = scCB2.Close()
+	_ = c4.Close()
+
+	if !v.echCB.isOpen(time.Now()) {
+		t.Fatal("expected circuit breaker to open after 2 consecutive post-SH fatal alerts")
+	}
+	v.echCB.recordSuccess()
+	if v.echCB.isOpen(time.Now()) {
+		t.Fatal("expected recordSuccess to reset circuit breaker")
+	}
+
+	// 4. CloseWrite() in echModePending, echModeSpliced, and echModeFallback.
+	scPendingCW := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "cw-pending.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
+	if err := scPendingCW.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite in echModePending failed: %v", err)
+	}
+	if _, rErr := scPendingCW.Read(make([]byte, 1)); rErr == nil {
+		t.Fatal("expected closed error after CloseWrite on empty pending conn")
+	}
+
+	splicedInner1, splicedInner2 := net.Pipe()
+	defer splicedInner2.Close()
+	cwWrap := &testCloseWriteConn{Conn: splicedInner1}
+	scSplicedCW := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "cw-spliced.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
+	scSplicedCW.finishInit(cwWrap, echModeSpliced, nil)
+	if err := scSplicedCW.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite in echModeSpliced failed: %v", err)
+	}
+	if !cwWrap.cwCalled {
+		t.Fatal("expected CloseWrite in echModeSpliced to call underlying CloseWrite()")
+	}
+	_ = scSplicedCW.Close()
+
+	fb1, fb2 := net.Pipe()
+	defer fb2.Close()
+	scFallbackCW := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "cw-fb.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
+	scFallbackCW.finishInit(fb1, echModeFallback, nil)
+	if err := scFallbackCW.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite in echModeFallback failed: %v", err)
+	}
+	if _, err := fb2.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected fallback active conn to be closed on CloseWrite")
+	}
+}
+
+type testCloseWriteConn struct {
+	net.Conn
+	cwCalled bool
+}
+
+func (c *testCloseWriteConn) CloseWrite() error {
+	c.cwCalled = true
+	return nil
 }

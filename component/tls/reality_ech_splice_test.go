@@ -177,4 +177,80 @@ func TestClassifyServerHelloAndHRRMihomo(t *testing.T) {
 	if IsTLS13ServerHello(hrr) || !IsTLS13HelloRetryRequest(hrr) {
 		t.Fatal("HRR must classify as SHHRR, not SHTLS13")
 	}
+
+	// Alert classifies as SHAlert.
+	alert := []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 40}
+	if got := ClassifyServerHello(alert); got != SHAlert {
+		t.Fatalf("alert record want SHAlert, got %d", got)
+	}
+
+	// Multi-record fragmented >4KB TLS 1.3 ServerHello.
+	var longSH bytes.Buffer
+	longSH.Write([]byte{0x03, 0x03})
+	longSH.Write(rnd[:])
+	longSH.Write([]byte{0x00, 0x13, 0x01, 0x00})
+	exts := make([]byte, 0, 5020)
+	exts = append(exts, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04)
+	pad := make([]byte, 5000)
+	exts = append(exts, 0x00, 0x15, byte(len(pad)>>8), byte(len(pad)))
+	exts = append(exts, pad...)
+	var u16 [2]byte
+	binary.BigEndian.PutUint16(u16[:], uint16(len(exts)))
+	longSH.Write(u16[:])
+	longSH.Write(exts)
+	hsBody := longSH.Bytes()
+	hs := make([]byte, 4+len(hsBody))
+	hs[0] = 0x02
+	hs[1], hs[2], hs[3] = byte(len(hsBody)>>16), byte(len(hsBody)>>8), byte(len(hsBody))
+	copy(hs[4:], hsBody)
+	wrap := func(p []byte) []byte {
+		out := make([]byte, 5+len(p))
+		out[0], out[1], out[2] = 0x16, 0x03, 0x03
+		binary.BigEndian.PutUint16(out[3:5], uint16(len(p)))
+		copy(out[5:], p)
+		return out
+	}
+	frag1 := wrap(hs[:19])
+	frag2 := wrap(hs[19:2500])
+	frag3 := wrap(hs[2500:])
+	if ClassifyServerHello(frag1) != SHIncomplete {
+		t.Fatal("expected SHIncomplete on frag1")
+	}
+	if ClassifyServerHello(append(append([]byte{}, frag1...), frag2...)) != SHIncomplete {
+		t.Fatal("expected SHIncomplete on frag1+frag2")
+	}
+	if !IsTLS13ServerHello(append(append(append([]byte{}, frag1...), frag2...), frag3...)) {
+		t.Fatal("expected fragmented >4KB ServerHello to classify as SHTLS13")
+	}
+
+	// Security rejections (mux, 4-in-6, zoned IP, 2001:2::/48, duplicate extECH, empty SNI, IP coverSNI).
+	priv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	ch13 := buildTestECHClientHello("www.google.com", true)
+	badTargets := []ECHSpliceTarget{
+		{AddrType: ECHAtypDomain, Domain: "v1.mux.cool", Port: 443},
+		{AddrType: ECHAtypDomain, Domain: "v1.rvs.cool", Port: 443},
+		{AddrType: ECHAtypDomain, Domain: "fc00::1%eth0", Port: 443},
+		{AddrType: ECHAtypDomain, Domain: "[fc00::1]", Port: 443},
+		{AddrType: ECHAtypIPv6, IP: netip.MustParseAddr("::ffff:198.18.0.1"), Port: 443},
+		{AddrType: ECHAtypIPv6, IP: netip.MustParseAddr("2001:2::1"), Port: 443},
+	}
+	for _, tgt := range badTargets {
+		if err := validateECHTarget(tgt); err == nil {
+			t.Fatalf("expected validateECHTarget to reject %+v", tgt)
+		}
+	}
+	if _, err := MaskECHClientHello(ch13, priv.PublicKey(), "sec", "1.1.1.1", ECHSpliceTarget{AddrType: ECHAtypDomain, Domain: "www.example.com", Port: 443}, time.Now()); err == nil {
+		t.Fatal("expected IP coverSNI to be rejected")
+	}
+	dup := buildTestECHClientHello("www.example.com", true,
+		echTLSExtension{typ: echExtEncryptedCH, data: []byte{1, 2}},
+		echTLSExtension{typ: echExtEncryptedCH, data: []byte{3, 4}},
+	)
+	if _, err := parseECHClientHello(dup); err == nil {
+		t.Fatal("expected duplicate extECH rejection")
+	}
+	emptySNI := buildTestECHClientHello("", true, echTLSExtension{typ: echExtServerName, data: []byte{0, 0}})
+	if _, err := parseECHClientHello(emptySNI); err == nil {
+		t.Fatal("expected empty SNI list rejection")
+	}
 }
