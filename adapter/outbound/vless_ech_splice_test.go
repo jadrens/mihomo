@@ -739,6 +739,55 @@ func TestMihomoECHSpliceRegressions(t *testing.T) {
 		t.Fatal("expected recordSuccess to reset circuit breaker")
 	}
 
+	// Encrypted 19B alert + early teardown trips circuit breaker, while 2-record HTTP GET resets it.
+	encAlert := append([]byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01, 0x17, 0x03, 0x03, 0x00, 19}, make([]byte, 19)...)
+	for i := 0; i < 2; i++ {
+		scE := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "enc-cb.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
+		e1, e2 := net.Pipe()
+		go func() { _, _ = io.Copy(io.Discard, e2) }()
+		scE.finishInit(e1, echModeSpliced, nil)
+		_, _ = scE.Write(encAlert)
+		_ = scE.Close()
+		_ = e2.Close()
+	}
+	if !v.echCB.isOpen(time.Now()) {
+		t.Fatal("expected circuit breaker to open after 2 encrypted 19B TLS 1.3 alerts")
+	}
+	v.echCB.recordSuccess()
+
+	finOnly := append([]byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01, 0x17, 0x03, 0x03, 0x00, 69}, make([]byte, 69)...)
+	for i := 0; i < 2; i++ {
+		scT := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "td-cb.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
+		scT.mu.Lock()
+		scT.pendingRead = []byte{0x01}
+		scT.postSH.splicedAt = time.Now()
+		scT.mu.Unlock()
+		t1, t2 := net.Pipe()
+		go func() { _, _ = io.Copy(io.Discard, t2) }()
+		scT.finishInit(t1, echModeSpliced, nil)
+		_, _ = scT.Read(make([]byte, 1))
+		_, _ = scT.Write(finOnly)
+		_ = scT.Close()
+		_ = t2.Close()
+	}
+	if !v.echCB.isOpen(time.Now()) {
+		t.Fatal("expected circuit breaker to open after 2 early post-SH teardowns")
+	}
+	v.echCB.recordSuccess()
+
+	httpGetRec := append([]byte{0x17, 0x03, 0x03, 0x00, 60}, make([]byte, 60)...)
+	scOK := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "ok-cb.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
+	o1, o2 := net.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, o2) }()
+	scOK.finishInit(o1, echModeSpliced, nil)
+	_, _ = scOK.Write(finOnly)
+	_, _ = scOK.Write(httpGetRec)
+	if !scOK.WriterReplaceable() {
+		t.Fatal("expected WriterReplaceable true after 2nd 0x17 HTTP GET record settled")
+	}
+	_ = scOK.Close()
+	_ = o2.Close()
+
 	// 4. CloseWrite() in echModePending, echModeSpliced, and echModeFallback.
 	scPendingCW := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "cw-pending.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
 	if err := scPendingCW.CloseWrite(); err != nil {

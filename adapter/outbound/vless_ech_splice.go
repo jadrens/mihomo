@@ -191,58 +191,111 @@ func (b *echCircuitBreaker) recordFailure(now time.Time) (bool, time.Duration) {
 	return false, 0
 }
 
-const (
-	postSHNeedMore = iota
-	postSHHandshakeOK
-	postSHFatalAlert
-)
-
-func isPostSHFatalAlertDesc(desc byte) bool {
-	switch desc {
-	case 10, 20, 40, 46, 47, 50, 51, 112:
-		return true
-	default:
-		return false
-	}
+type postSHTracker struct {
+	settled     bool
+	shDelivered bool
+	uplinkBytes int
+	appRecords  int
+	skipBytes   int
+	pending     []byte
+	splicedAt   time.Time
 }
 
-func inspectPostSHUplink(data []byte) int {
-	pos := 0
-	for pos < len(data) {
-		ct := data[pos]
-		if ct != 0x14 && ct != 0x15 {
-			return postSHHandshakeOK
-		}
-		if pos+5 > len(data) {
-			return postSHNeedMore
-		}
-		verMajor, verMinor := data[pos+1], data[pos+2]
-		if verMajor != 0x03 || verMinor < 0x01 || verMinor > 0x04 {
-			return postSHHandshakeOK
-		}
-		recLen := int(data[pos+3])<<8 | int(data[pos+4])
-		if ct == 0x14 && recLen == 1 {
-			if pos+6 > len(data) {
-				return postSHNeedMore
+func (t *postSHTracker) feed(p []byte) (settledNow bool, isFailure bool) {
+	if t.settled || len(p) == 0 {
+		return false, false
+	}
+	t.uplinkBytes += len(p)
+	b := p
+	if len(t.pending) > 0 {
+		merged := make([]byte, len(t.pending)+len(p))
+		copy(merged, t.pending)
+		copy(merged[len(t.pending):], p)
+		t.pending = nil
+		b = merged
+	}
+	for len(b) > 0 {
+		if t.skipBytes > 0 {
+			n := t.skipBytes
+			if n > len(b) {
+				n = len(b)
 			}
-			pos += 6
+			t.skipBytes -= n
+			b = b[n:]
+			continue
+		}
+		ct := b[0]
+		if ct != 0x14 && ct != 0x15 && ct != 0x17 {
+			t.settled = true
+			return true, false
+		}
+		if len(b) < 5 {
+			t.pending = append([]byte(nil), b...)
+			break
+		}
+		if b[1] != 0x03 || b[2] < 0x01 || b[2] > 0x04 {
+			t.settled = true
+			return true, false
+		}
+		recLen := int(b[3])<<8 | int(b[4])
+		if ct == 0x14 {
+			if recLen != 1 {
+				t.settled = true
+				return true, false
+			}
+			if len(b) < 6 {
+				t.pending = append([]byte(nil), b...)
+				break
+			}
+			b = b[6:]
 			continue
 		}
 		if ct == 0x15 {
 			if recLen != 2 {
-				return postSHHandshakeOK
+				t.settled = true
+				return true, false
 			}
-			if pos+7 > len(data) {
-				return postSHNeedMore
+			if len(b) < 7 {
+				t.pending = append([]byte(nil), b...)
+				break
 			}
-			if data[pos+5] == 0x02 && isPostSHFatalAlertDesc(data[pos+6]) {
-				return postSHFatalAlert
+			t.settled = true
+			if b[5] == 0x02 && b[6] != 0x00 {
+				return true, true
 			}
-			return postSHHandshakeOK
+			return true, false
 		}
-		return postSHHandshakeOK
+		// ct == 0x17: ApplicationData / encrypted TLS 1.3 handshake or alert.
+		t.appRecords++
+		if t.appRecords == 1 && recLen >= 17 && recLen <= 24 {
+			t.settled = true
+			return true, true
+		}
+		if t.appRecords >= 2 || t.uplinkBytes > 128 {
+			t.settled = true
+			return true, false
+		}
+		totalRec := 5 + recLen
+		if len(b) >= totalRec {
+			b = b[totalRec:]
+		} else {
+			t.skipBytes = totalRec - len(b)
+			b = nil
+		}
 	}
-	return postSHNeedMore
+	if t.uplinkBytes > 128 {
+		t.settled = true
+		return true, false
+	}
+	return false, false
+}
+
+func (t *postSHTracker) onTeardown(now time.Time) bool {
+	if t.settled {
+		return false
+	}
+	t.settled = true
+	return t.shDelivered && t.uplinkBytes > 0 && t.appRecords <= 1 && t.uplinkBytes <= 128 && now.Sub(t.splicedAt) < 5*time.Second
 }
 
 func isValidECHCoverSNI(coverSNI string) bool {
@@ -430,20 +483,19 @@ type echSpliceConn struct {
 
 	writeMu sync.Mutex
 
-	mu              sync.Mutex
-	mode            echSpliceMode
-	active          net.Conn
-	probingConn     net.Conn
-	initErr         error
-	firstBuf        []byte
-	pendingRead     []byte
-	pendingOff      int
-	postSHInspected bool
-	postSHPending   []byte
-	readDeadline    time.Time
-	writeDeadline   time.Time
-	deadlineCh      chan struct{}
-	closed          bool
+	mu            sync.Mutex
+	mode          echSpliceMode
+	active        net.Conn
+	probingConn   net.Conn
+	initErr       error
+	firstBuf      []byte
+	pendingRead   []byte
+	pendingOff    int
+	postSH        postSHTracker
+	readDeadline  time.Time
+	writeDeadline time.Time
+	deadlineCh    chan struct{}
+	closed        bool
 }
 
 func newECHSpliceConn(
@@ -508,35 +560,15 @@ func (c *echSpliceConn) inspectPostSHBytes(b []byte) {
 		return
 	}
 	c.mu.Lock()
-	if c.mode != echModeSpliced || c.postSHInspected {
+	if c.mode != echModeSpliced || c.postSH.settled {
 		c.mu.Unlock()
 		return
 	}
-	need := 64 - len(c.postSHPending)
-	if need > 0 {
-		if len(b) > need {
-			c.postSHPending = append(c.postSHPending, b[:need]...)
-		} else {
-			c.postSHPending = append(c.postSHPending, b...)
-		}
-	}
-	verdict := inspectPostSHUplink(c.postSHPending)
-	settled := false
-	fatal := false
-	if verdict == postSHFatalAlert {
-		c.postSHInspected = true
-		c.postSHPending = nil
-		settled = true
-		fatal = true
-	} else if verdict == postSHHandshakeOK || len(c.postSHPending) >= 64 {
-		c.postSHInspected = true
-		c.postSHPending = nil
-		settled = true
-	}
+	settledNow, isFailure := c.postSH.feed(b)
 	c.mu.Unlock()
 
-	if settled && c.v != nil && c.v.echCB != nil {
-		if fatal {
+	if settledNow && c.v != nil && c.v.echCB != nil {
+		if isFailure {
 			if opened, openFor := c.v.echCB.recordFailure(time.Now()); opened {
 				log.Warnln("[REALITY ECH-Splice] post-ServerHello fatal TLS alert (possible config/secret mismatch or cover-site hijack); opening circuit breaker for %v", openFor)
 			}
@@ -559,7 +591,7 @@ func (c *echSpliceConn) Write(p []byte) (int, error) {
 	if (c.mode == echModeSpliced || c.mode == echModeFallback) && c.active != nil {
 		active := c.active
 		initErr := c.initErr
-		shouldInspect := c.mode == echModeSpliced && !c.postSHInspected
+		shouldInspect := c.mode == echModeSpliced && !c.postSH.settled
 		c.mu.Unlock()
 		if initErr != nil {
 			return 0, initErr
@@ -582,7 +614,7 @@ func (c *echSpliceConn) Write(p []byte) (int, error) {
 	if (c.mode == echModeSpliced || c.mode == echModeFallback) && c.active != nil {
 		active := c.active
 		initErr := c.initErr
-		shouldInspect := c.mode == echModeSpliced && !c.postSHInspected
+		shouldInspect := c.mode == echModeSpliced && !c.postSH.settled
 		c.mu.Unlock()
 		if initErr != nil {
 			return 0, initErr
@@ -763,6 +795,7 @@ func (c *echSpliceConn) activate(parsed *tlsC.ParsedECHClientHello, origCH, trai
 		c.mu.Lock()
 		c.pendingRead = append([]byte(nil), shBuf[:total]...)
 		c.pendingOff = 0
+		c.postSH.splicedAt = time.Now()
 		c.mu.Unlock()
 		c.finishInit(rawConn, echModeSpliced, nil)
 		log.Debugln("[REALITY ECH-Splice] %s -> TLS 1.3 direct splice active", c.metadata.RemoteAddress())
@@ -894,6 +927,7 @@ func (c *echSpliceConn) Read(b []byte) (int, error) {
 			if c.pendingOff >= len(c.pendingRead) {
 				c.pendingRead = nil
 				c.pendingOff = 0
+				c.postSH.shDelivered = true
 			}
 			c.mu.Unlock()
 			return n, nil
@@ -1007,7 +1041,7 @@ func (c *echSpliceConn) ReaderReplaceable() bool {
 func (c *echSpliceConn) WriterReplaceable() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return (c.mode == echModeFallback || (c.mode == echModeSpliced && c.postSHInspected)) &&
+	return (c.mode == echModeFallback || (c.mode == echModeSpliced && c.postSH.settled)) &&
 		c.initErr == nil &&
 		!c.closed &&
 		c.active != nil
@@ -1060,6 +1094,7 @@ func (c *echSpliceConn) ReadBuffer(buffer *buf.Buffer) error {
 		if c.pendingOff >= len(c.pendingRead) {
 			c.pendingRead = nil
 			c.pendingOff = 0
+			c.postSH.shDelivered = true
 		}
 		c.mu.Unlock()
 		return nil
@@ -1089,7 +1124,7 @@ func (c *echSpliceConn) WriteBuffer(buffer *buf.Buffer) error {
 	shouldInspect := false
 	if (c.mode == echModeSpliced || c.mode == echModeFallback) && c.initErr == nil && !c.closed && c.active != nil {
 		ew, _ = c.active.(N.ExtendedWriter)
-		shouldInspect = c.mode == echModeSpliced && !c.postSHInspected
+		shouldInspect = c.mode == echModeSpliced && !c.postSH.settled
 	}
 	c.mu.Unlock()
 
@@ -1112,6 +1147,10 @@ func (c *echSpliceConn) Close() error {
 	c.closeCancel()
 
 	c.mu.Lock()
+	var recordTeardownFail bool
+	if c.mode == echModeSpliced {
+		recordTeardownFail = c.postSH.onTeardown(time.Now())
+	}
 	c.closed = true
 	c.mode = echModeClosed
 	c.pendingRead = nil
@@ -1124,6 +1163,12 @@ func (c *echSpliceConn) Close() error {
 		close(c.initDone)
 	})
 	c.mu.Unlock()
+
+	if recordTeardownFail && c.v != nil && c.v.echCB != nil {
+		if opened, openFor := c.v.echCB.recordFailure(time.Now()); opened {
+			log.Warnln("[REALITY ECH-Splice] post-ServerHello early teardown (possible config/secret mismatch or cover-site hijack); opening circuit breaker for %v", openFor)
+		}
+	}
 
 	var err error
 	if probing != nil && probing != active {
