@@ -20,6 +20,7 @@ import (
 	"github.com/metacubex/mihomo/ntp"
 	"github.com/metacubex/mihomo/transport/gun"
 	"github.com/metacubex/mihomo/transport/vless/encryption"
+	"github.com/metacubex/mihomo/transport/vless/vision"
 	mihomoVMess "github.com/metacubex/mihomo/transport/vmess"
 	"github.com/metacubex/mihomo/transport/xhttp"
 
@@ -56,6 +57,22 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 	}
 
 	service := NewService[string](h)
+	userSeeds := make([]*vision.SeedConfig, len(config.Users))
+	for i, user := range config.Users {
+		seed := user.VisionSeed
+		if seed == nil {
+			seed = config.VisionSeed
+		}
+		if err := seed.Validate(user.Flow); err != nil {
+			return nil, err
+		}
+		userSeeds[i] = seed
+	}
+	if len(config.Users) == 0 && config.VisionSeed != nil {
+		if err := config.VisionSeed.Validate("xtls-rprx-vision"); err != nil {
+			return nil, err
+		}
+	}
 	service.UpdateUsers(
 		common.Map(config.Users, func(it LC.VlessUser) string {
 			return it.Username
@@ -66,6 +83,11 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		common.Map(config.Users, func(it LC.VlessUser) string {
 			return it.Flow
 		}))
+	service.UpdateUserVisionSeeds(
+		common.Map(config.Users, func(it LC.VlessUser) string {
+			return it.Username
+		}),
+		userSeeds)
 
 	sl = &Listener{config: config, service: service}
 

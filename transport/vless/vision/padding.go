@@ -32,6 +32,10 @@ func ApplyPadding(buffer *buf.Buffer, command byte, userUUID *[]byte, paddingTLS
 		}
 	}
 
+	writeVisionFrame(buffer, command, userUUID, contentLen, paddingLen)
+}
+
+func writeVisionFrame(buffer *buf.Buffer, command byte, userUUID *[]byte, contentLen, paddingLen int32) {
 	binary.BigEndian.PutUint16(buffer.ExtendHeader(2), uint16(paddingLen))
 	binary.BigEndian.PutUint16(buffer.ExtendHeader(2), uint16(contentLen))
 	buffer.ExtendHeader(1)[0] = command

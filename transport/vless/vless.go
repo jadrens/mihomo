@@ -4,6 +4,7 @@ import (
 	"net"
 
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/transport/vless/vision"
 
 	"github.com/gofrs/uuid/v5"
 )
@@ -42,8 +43,9 @@ type DstAddr struct {
 
 // Client is vless connection generator
 type Client struct {
-	uuid   uuid.UUID
-	Addons *Addons
+	uuid       uuid.UUID
+	Addons     *Addons
+	VisionSeed *vision.SeedConfig
 }
 
 // StreamConn return a Conn with net.Conn and DstAddr

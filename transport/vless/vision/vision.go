@@ -35,6 +35,7 @@ func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error)
 		readFilterUUID:             true,
 		writeFilterApplicationData: true,
 		writeOnceUserUUID:          userUUID.Bytes(),
+		closeCh:                    make(chan struct{}),
 	}
 	var t reflect.Type
 	var p unsafe.Pointer

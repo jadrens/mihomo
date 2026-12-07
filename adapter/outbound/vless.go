@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"strconv"
@@ -24,6 +25,7 @@ import (
 	"github.com/metacubex/mihomo/transport/tuic/common"
 	"github.com/metacubex/mihomo/transport/vless"
 	"github.com/metacubex/mihomo/transport/vless/encryption"
+	"github.com/metacubex/mihomo/transport/vless/vision"
 	"github.com/metacubex/mihomo/transport/vmess"
 	"github.com/metacubex/mihomo/transport/xhttp"
 
@@ -86,8 +88,51 @@ type VlessOption struct {
 	Fingerprint       string            `proxy:"fingerprint,omitempty"`
 	Certificate       string            `proxy:"certificate,omitempty"`
 	PrivateKey        string            `proxy:"private-key,omitempty"`
-	ServerName        string            `proxy:"servername,omitempty"`
-	ClientFingerprint string            `proxy:"client-fingerprint,omitempty"`
+	ServerName        string             `proxy:"servername,omitempty"`
+	ClientFingerprint string             `proxy:"client-fingerprint,omitempty"`
+	VisionSeed        *VisionSeedOptions `proxy:"vision-seed,omitempty"`
+}
+
+type VisionSeedOptions struct {
+	RegularMin int `proxy:"regular-min,omitempty"`
+	RegularMax int `proxy:"regular-max,omitempty"`
+	LongMin    int `proxy:"long-min,omitempty"`
+	LongMax    int `proxy:"long-max,omitempty"`
+	DelayMinMs int `proxy:"delay-min-ms,omitempty"`
+	DelayMaxMs int `proxy:"delay-max-ms,omitempty"`
+	IntervalMs int `proxy:"interval-ms,omitempty"`
+	Packets    int `proxy:"packets,omitempty"`
+}
+
+func (o *VisionSeedOptions) Parse(flow string) (*vision.SeedConfig, error) {
+	if o == nil {
+		return nil, nil
+	}
+	values := []int{
+		o.RegularMin, o.RegularMax,
+		o.LongMin, o.LongMax,
+		o.DelayMinMs, o.DelayMaxMs,
+		o.IntervalMs, o.Packets,
+	}
+	for _, v := range values {
+		if v < 0 || v > math.MaxUint32 {
+			return nil, errors.New("VLESS vision-seed values must be non-negative 32-bit integers")
+		}
+	}
+	cfg := &vision.SeedConfig{
+		RegularMin: uint32(o.RegularMin),
+		RegularMax: uint32(o.RegularMax),
+		LongMin:    uint32(o.LongMin),
+		LongMax:    uint32(o.LongMax),
+		DelayMinMs: uint32(o.DelayMinMs),
+		DelayMaxMs: uint32(o.DelayMaxMs),
+		IntervalMs: uint32(o.IntervalMs),
+		Packets:    uint32(o.Packets),
+	}
+	if err := cfg.Validate(flow); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 type XHTTPOptions struct {
@@ -473,6 +518,11 @@ func NewVless(option VlessOption) (*Vless, error) {
 		}
 	}
 
+	visionSeed, err := option.VisionSeed.Parse(option.Flow)
+	if err != nil {
+		return nil, err
+	}
+
 	switch option.PacketEncoding {
 	case "packetaddr", "packet":
 		option.PacketAddr = true
@@ -490,6 +540,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 	if err != nil {
 		return nil, err
 	}
+	client.VisionSeed = visionSeed
 
 	v := &Vless{
 		Base: NewBase(BaseOption{

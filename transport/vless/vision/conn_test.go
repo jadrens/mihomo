@@ -208,6 +208,7 @@ func newTestVisionConn(outer, raw net.Conn) *Conn {
 		isTLS12orAbove:             true,
 		enableXTLS:                 true,
 		writeFilterApplicationData: true,
+		closeCh:                    make(chan struct{}),
 	}
 }
 
@@ -267,4 +268,8 @@ type visionTestConn struct {
 
 func (c *visionTestConn) Write(p []byte) (int, error) {
 	return c.output.Write(p)
+}
+
+func (c *visionTestConn) Close() error {
+	return nil
 }

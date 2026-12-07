@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"unsafe"
 
 	"github.com/metacubex/mihomo/common/buf"
@@ -47,6 +48,9 @@ type Conn struct {
 	writeRecords               tlsRecordBoundary
 	writeDirect                bool
 	writeOnceUserUUID          []byte
+	seed                       *visionSeed
+	closeOnce                  sync.Once
+	closeCh                    chan struct{}
 }
 
 func (vc *Conn) Read(b []byte) (int, error) {
@@ -197,8 +201,18 @@ func (vc *Conn) Write(p []byte) (int, error) {
 func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 	if vc.writeFilterApplicationData {
 		if buffer.IsEmpty() {
-			ApplyPadding(buffer, commandPaddingContinue, &vc.writeOnceUserUUID, true) // we do a long padding to hide vless header
-			return vc.ExtendedWriter.WriteBuffer(buffer)
+			shaped := vc.applyPadding(buffer, commandPaddingContinue, true) // we do a long padding to hide vless header
+			if shaped {
+				if err = vc.waitSeedSlot(); err != nil {
+					buffer.Release()
+					return err
+				}
+			}
+			err = vc.ExtendedWriter.WriteBuffer(buffer)
+			if err == nil && shaped {
+				vc.markSeedWrite()
+			}
+			return err
 		}
 
 		vc.FilterTLS(buffer.Bytes())
@@ -208,6 +222,7 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 		for i, buffer := range buffers {
 			command := commandPaddingContinue
 			var directTail *buf.Buffer
+			shaped := false
 			if applyPadding {
 				cutAt := vc.writeRecords.consume(buffer.Bytes(), &allowDirect)
 				switch {
@@ -227,13 +242,29 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 					vc.writeFilterApplicationData = false
 					applyPadding = false
 				}
-				ApplyPadding(buffer, command, &vc.writeOnceUserUUID, vc.isTLS)
+				shaped = vc.applyPadding(buffer, command, vc.isTLS)
+			}
+
+			if shaped {
+				if err = vc.waitSeedSlot(); err != nil {
+					if directTail != nil {
+						buffer.Release()
+					}
+					buf.ReleaseMulti(buffers[i:])
+					return err
+				}
 			}
 
 			err = vc.ExtendedWriter.WriteBuffer(buffer)
 			if err != nil {
+				if directTail != nil {
+					buffer.Release()
+				}
 				buf.ReleaseMulti(buffers[i:]) // release unwritten buffers
 				return
+			}
+			if shaped {
+				vc.markSeedWrite()
 			}
 			if command == commandPaddingDirect {
 				vc.ExtendedWriter = N.NewExtendedWriter(vc.netConn)
@@ -271,6 +302,14 @@ func (vc *Conn) FrontHeadroom() int {
 
 func (vc *Conn) RearHeadroom() int {
 	rearHeadroom := 500 + 900
+	if vc.seed != nil {
+		if int(vc.seed.RegularMax) > rearHeadroom {
+			rearHeadroom = int(vc.seed.RegularMax)
+		}
+		if int(vc.seed.LongMax) > rearHeadroom {
+			rearHeadroom = int(vc.seed.LongMax)
+		}
+	}
 	if vc.writeFilterApplicationData { // The writer may be replaced, add the required value for vc.netConn
 		if abs := N.CalculateRearHeadroom(vc.netConn) - N.CalculateRearHeadroom(vc.Conn); abs > 0 {
 			rearHeadroom += abs
@@ -319,6 +358,11 @@ func (vc *Conn) WriterReplaceable() bool {
 }
 
 func (vc *Conn) Close() error {
+	if vc.closeCh != nil {
+		vc.closeOnce.Do(func() {
+			close(vc.closeCh)
+		})
+	}
 	if vc.ReaderReplaceable() || vc.WriterReplaceable() { // ignore send closeNotify alert in tls.Conn
 		return vc.netConn.Close()
 	}

@@ -171,6 +171,9 @@ func newConn(conn net.Conn, client *Client, dst *DstAddr) (net.Conn, error) {
 			if err != nil {
 				return nil, err
 			}
+			if client.VisionSeed != nil {
+				visionConn.SetVisionSeed(client.VisionSeed)
+			}
 			return visionConn, nil
 		}
 	}
