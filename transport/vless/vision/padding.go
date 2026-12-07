@@ -45,7 +45,9 @@ func writeVisionFrame(buffer *buf.Buffer, command byte, userUUID *[]byte, conten
 	}
 
 	buffer.Extend(int(paddingLen))
-	log.Debugln("XTLS Vision write padding: command=%d, payloadLen=%d, paddingLen=%d", command, contentLen, paddingLen)
+	if log.Level() == log.DEBUG {
+		log.Debugln("XTLS Vision write padding: command=%d, payloadLen=%d, paddingLen=%d", command, contentLen, paddingLen)
+	}
 }
 
 const xrayBufSize = 8192

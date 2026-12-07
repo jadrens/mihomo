@@ -143,8 +143,10 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 			vc.readRemainingPadding = int(binary.BigEndian.Uint16(header[3:]))
 			vc.readRemainingContent = int(binary.BigEndian.Uint16(header[1:]))
 			vc.readLastCommand = header[0]
-			log.Debugln("XTLS Vision read padding: command=%d, payloadLen=%d, paddingLen=%d",
-				vc.readLastCommand, vc.readRemainingContent, vc.readRemainingPadding)
+			if log.Level() == log.DEBUG {
+				log.Debugln("XTLS Vision read padding: command=%d, payloadLen=%d, paddingLen=%d",
+					vc.readLastCommand, vc.readRemainingContent, vc.readRemainingPadding)
+			}
 			return vc.ReadBuffer(buffer)
 			//}
 		case commandPaddingEnd:
@@ -183,7 +185,9 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 			if vc.input == nil && vc.rawInput == nil {
 				vc.readProcess = false
 				vc.ExtendedReader = N.NewExtendedReader(vc.netConn)
-				log.Debugln("XTLS Vision direct read start")
+				if log.Level() == log.DEBUG {
+					log.Debugln("XTLS Vision direct read start")
+				}
 			}
 			if needReturn {
 				return nil
@@ -398,7 +402,9 @@ func (vc *Conn) writeWithScheme(buffer *buf.Buffer) (bool, error) {
 
 	if vc.writeDirect {
 		vc.ExtendedWriter = N.NewExtendedWriter(vc.netConn)
-		log.Debugln("XTLS Vision direct write start")
+		if log.Level() == log.DEBUG {
+			log.Debugln("XTLS Vision direct write start")
+		}
 		if directTail != nil {
 			if err := vc.ExtendedWriter.WriteBuffer(directTail); err != nil {
 				return true, err
@@ -475,7 +481,9 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 			}
 			if command == commandPaddingDirect {
 				vc.ExtendedWriter = N.NewExtendedWriter(vc.netConn)
-				log.Debugln("XTLS Vision direct write start")
+				if log.Level() == log.DEBUG {
+					log.Debugln("XTLS Vision direct write start")
+				}
 				//time.Sleep(5 * time.Millisecond)
 				if directTail != nil {
 					err = vc.ExtendedWriter.WriteBuffer(directTail)
@@ -508,6 +516,9 @@ func (vc *Conn) FrontHeadroom() int {
 }
 
 func (vc *Conn) RearHeadroom() int {
+	if !vc.writeFilterApplicationData {
+		return 0
+	}
 	rearHeadroom := 500 + 900
 	if vc.seed != nil {
 		if int(vc.seed.RegularMax) > rearHeadroom {
@@ -520,10 +531,8 @@ func (vc *Conn) RearHeadroom() int {
 			rearHeadroom = int(vc.seed.scheme.MaxFrameBytes)
 		}
 	}
-	if vc.writeFilterApplicationData { // The writer may be replaced, add the required value for vc.netConn
-		if abs := N.CalculateRearHeadroom(vc.netConn) - N.CalculateRearHeadroom(vc.Conn); abs > 0 {
-			rearHeadroom += abs
-		}
+	if abs := N.CalculateRearHeadroom(vc.netConn) - N.CalculateRearHeadroom(vc.Conn); abs > 0 {
+		rearHeadroom += abs
 	}
 	return rearHeadroom
 }
@@ -544,27 +553,34 @@ func (vc *Conn) Upstream() any {
 	return vc.Conn
 }
 
+func (vc *Conn) UpstreamReader() any {
+	if !vc.readProcess && vc.readLastCommand == commandPaddingDirect {
+		return vc.netConn
+	}
+	return vc.Conn
+}
+
+func (vc *Conn) UpstreamWriter() any {
+	if vc.writeDirect {
+		return vc.netConn
+	}
+	return vc.Conn
+}
+
 func (vc *Conn) ReaderPossiblyReplaceable() bool {
-	return vc.readProcess
+	return true
 }
 
 func (vc *Conn) ReaderReplaceable() bool {
-	if !vc.readProcess &&
-		vc.readLastCommand == commandPaddingDirect {
-		return true
-	}
-	return false
+	return !vc.readProcess && vc.readRemainingBuffer == nil
 }
 
 func (vc *Conn) WriterPossiblyReplaceable() bool {
-	return vc.writeFilterApplicationData
+	return true
 }
 
 func (vc *Conn) WriterReplaceable() bool {
-	if vc.writeDirect {
-		return true
-	}
-	return false
+	return !vc.writeFilterApplicationData
 }
 
 func (vc *Conn) Close() error {
@@ -573,7 +589,9 @@ func (vc *Conn) Close() error {
 			close(vc.closeCh)
 		})
 	}
-	if vc.ReaderReplaceable() || vc.WriterReplaceable() { // ignore send closeNotify alert in tls.Conn
+	// Preserve outer TLS close_notify for commandPaddingEnd (TLS 1.2 / plain TCP);
+	// only bypass outer TLS on XTLS direct mode.
+	if vc.writeDirect || (!vc.readProcess && vc.readLastCommand == commandPaddingDirect) {
 		return vc.netConn.Close()
 	}
 	return vc.Conn.Close()

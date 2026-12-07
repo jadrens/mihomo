@@ -53,16 +53,14 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 
 		uConn := utls.UClient(conn, uConfig, fingerprint)
 		verifier.UConn = uConn
-		err := uConn.BuildHandshakeState()
-		if err != nil {
-			return nil, err
-		}
-
+		var err error
 		if !realityConfig.SupportX25519MLKEM768 { // for X25519MLKEM768 does not work properly with the old reality server
 			err = BuildRemovedX25519MLKEM768HandshakeState(uConn)
-			if err != nil {
-				return nil, err
-			}
+		} else {
+			err = uConn.BuildHandshakeState()
+		}
+		if err != nil {
+			return nil, err
 		}
 
 		hello := uConn.HandshakeState.Hello

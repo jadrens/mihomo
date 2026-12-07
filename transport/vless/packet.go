@@ -1,51 +1,86 @@
 package vless
 
 import (
+	"bufio"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 
 	"github.com/metacubex/mihomo/common/pool"
 )
 
+const packetReadBufSize = 8192
+
 type PacketConn struct {
 	net.Conn
-	rAddr net.Addr
+	rAddr  net.Addr
+	reader *bufio.Reader
+}
+
+func (c *PacketConn) getReader() io.Reader {
+	if c.reader != nil {
+		return c.reader
+	}
+	return c.Conn
 }
 
 func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	err := binary.Write(c.Conn, binary.BigEndian, uint16(len(b)))
+	if len(b) > 0xffff {
+		return 0, errors.New("packet too large")
+	}
+	total := 2 + len(b)
+	var stackBuf [2048]byte
+	var frame []byte
+	var pooled []byte
+	if total <= len(stackBuf) {
+		frame = stackBuf[:total]
+	} else {
+		pooled = pool.Get(total)
+		defer func() {
+			_ = pool.Put(pooled)
+		}()
+		frame = pooled[:total]
+	}
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(b)))
+	copy(frame[2:], b)
+
+	n, err := c.Conn.Write(frame)
 	if err != nil {
+		if n > 2 {
+			return n - 2, err
+		}
 		return 0, err
 	}
-
-	return c.Conn.Write(b)
+	return len(b), nil
 }
 
 func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
-	var length uint16
-	err := binary.Read(c.Conn, binary.BigEndian, &length)
-	if err != nil {
+	r := c.getReader()
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
 		return 0, nil, err
 	}
-	if len(b) < int(length) {
+	length := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if len(b) < length {
 		return 0, nil, io.ErrShortBuffer
 	}
-	n, err := io.ReadFull(c.Conn, b[:length])
+	n, err := io.ReadFull(r, b[:length])
 	return n, c.rAddr, err
 }
 
 func (c *PacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
-	var length uint16
-	err = binary.Read(c.Conn, binary.BigEndian, &length)
-	if err != nil {
+	r := c.getReader()
+	var lenBuf [2]byte
+	if _, err = io.ReadFull(r, lenBuf[:]); err != nil {
 		return
 	}
-	readBuf := pool.Get(int(length))
+	length := int(binary.BigEndian.Uint16(lenBuf[:]))
+	readBuf := pool.Get(length)
 	put = func() {
 		_ = pool.Put(readBuf)
 	}
-	n, err := io.ReadFull(c.Conn, readBuf)
+	n, err := io.ReadFull(r, readBuf[:length])
 	if err != nil {
 		put()
 		put = nil

@@ -38,6 +38,8 @@ func NewNetPacketConn(pc net.PacketConn) net.PacketConn {
 			enhancePacketConn: enhancePacketConn{
 				netPacketConn:     npc,
 				enhancePacketConn: enhancePC,
+				reqCh:             make(chan struct{}, 1),
+				closeCh:           make(chan struct{}),
 			},
 		}
 		if singPC, isSingPC := pc.(packet.SingPacketConn); isSingPC {

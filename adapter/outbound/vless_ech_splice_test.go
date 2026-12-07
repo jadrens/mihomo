@@ -576,7 +576,7 @@ func TestVlessECHSpliceServerFirstNoDeadlock(t *testing.T) {
 	conn, err := v.DialContext(context.Background(), &C.Metadata{
 		NetWork: C.TCP,
 		Host:    "smtp.example.com",
-		DstPort: 587,
+		DstPort: 2525,
 		DNSMode: C.DNSFakeIP,
 	})
 	if err != nil {
@@ -830,4 +830,36 @@ type testCloseWriteConn struct {
 func (c *testCloseWriteConn) CloseWrite() error {
 	c.cwCalled = true
 	return nil
+}
+
+func TestMihomoKnownNonTLSPortAndBackoff(t *testing.T) {
+	for _, port := range []uint16{22, 80, 587, 3306, 6379} {
+		if !isKnownNonTLSPort(port) {
+			t.Fatalf("expected port %d in non-TLS bypass set", port)
+		}
+	}
+	for _, port := range []uint16{443, 8443, 2525} {
+		if isKnownNonTLSPort(port) {
+			t.Fatalf("did not expect port %d in non-TLS bypass set", port)
+		}
+	}
+
+	c := newECHNonTLS13Cache(30 * time.Second)
+	k := echNonTLS13Key{atyp: tlsC.ECHAtypDomain, addr: "backoff.test", port: 443}
+	now := time.Now()
+	if c.has(k, now) {
+		t.Fatal("expected empty cache to return false")
+	}
+	c.markBackoff(k, now)
+	if !c.has(k, now.Add(29*time.Second)) {
+		t.Fatal("expected 1st backoff TTL = 30s")
+	}
+	c.markBackoff(k, now.Add(31*time.Second))
+	if !c.has(k, now.Add(90*time.Second)) {
+		t.Fatal("expected 2nd backoff TTL = 60s")
+	}
+	c.clear(k)
+	if c.has(k, now.Add(40*time.Second)) {
+		t.Fatal("expected clear() to reset cache entry")
+	}
 }

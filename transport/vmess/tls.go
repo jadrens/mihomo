@@ -106,15 +106,20 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 		})
 	}
 
+	if cfg.Reality != nil {
+		clientFingerprint, ok := tlsC.GetFingerprint(cfg.ClientFingerprint)
+		if !ok {
+			return nil, errors.New("REALITY is based on uTLS, please set a client-fingerprint")
+		}
+		return tlsC.GetRealityConn(ctx, conn, clientFingerprint, cfg.Host, cfg.Reality)
+	}
+
 	tlsConfig, err := cfg.ToStdConfig()
 	if err != nil {
 		return nil, err
 	}
 
 	if clientFingerprint, ok := tlsC.GetFingerprint(cfg.ClientFingerprint); ok {
-		if cfg.Reality != nil {
-			return tlsC.GetRealityConn(ctx, conn, clientFingerprint, tlsConfig.ServerName, cfg.Reality)
-		}
 		tlsConfig := tlsC.UConfig(tlsConfig)
 		err = cfg.ECH.ClientHandleUTLS(ctx, tlsConfig)
 		if err != nil {
@@ -126,9 +131,6 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 			return nil, err
 		}
 		return tlsConn, nil
-	}
-	if cfg.Reality != nil {
-		return nil, errors.New("REALITY is based on uTLS, please set a client-fingerprint")
 	}
 
 	err = cfg.ECH.ClientHandle(ctx, tlsConfig)

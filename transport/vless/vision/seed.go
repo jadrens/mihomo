@@ -5,6 +5,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/buf"
@@ -61,6 +62,24 @@ func parseSchemeRange(token string) (uint32, uint32, error) {
 		return 0, 0, errors.New("VLESS vision-seed scheme: size range must be ordered within 21-4096 bytes")
 	}
 	return uint32(minVal), uint32(maxVal), nil
+}
+
+var parsedSchemeCache sync.Map
+
+func getCachedParsedScheme(lines []string) *ParsedScheme {
+	if len(lines) == 0 {
+		return nil
+	}
+	key := strings.Join(lines, "\n")
+	if v, ok := parsedSchemeCache.Load(key); ok {
+		return v.(*ParsedScheme)
+	}
+	parsed, err := ParseScheme(lines)
+	if err != nil || parsed == nil {
+		return nil
+	}
+	parsedSchemeCache.Store(key, parsed)
+	return parsed
 }
 
 // ParseScheme parses and validates AnyTLS-style prefix shaping rules.
@@ -173,12 +192,14 @@ func (c *SeedConfig) Validate(flow string) error {
 		return errors.New("VLESS vision-seed delay bounds must be ordered, and delay and interval must be within 0-100ms")
 	}
 	if len(c.Scheme) > 0 {
-		if _, err := ParseScheme(c.Scheme); err != nil {
+		parsed, err := ParseScheme(c.Scheme)
+		if err != nil {
 			return err
 		}
 		if c.Packets > MaxSeedPackets {
 			return errors.New("VLESS vision-seed packets must be within 0-64 when scheme is set")
 		}
+		_ = parsed
 		return nil
 	}
 	if c.Packets < MinSeedPackets || c.Packets > MaxSeedPackets {
@@ -204,7 +225,10 @@ func (vc *Conn) SetVisionSeed(config *SeedConfig) {
 		vc.seed = nil
 		return
 	}
-	parsed, _ := ParseScheme(config.Scheme)
+	if (config.DelayMaxMs != 0 || config.IntervalMs != 0) && vc.closeCh == nil {
+		vc.closeCh = make(chan struct{})
+	}
+	parsed := getCachedParsedScheme(config.Scheme)
 	stop := config.Packets
 	if parsed != nil {
 		if parsed.HasStop {
@@ -268,10 +292,12 @@ func (vc *Conn) waitSeedSlot() error {
 	if seed == nil || (seed.DelayMaxMs == 0 && seed.IntervalMs == 0) {
 		return nil
 	}
-	select {
-	case <-vc.closeCh:
-		return net.ErrClosed
-	default:
+	if vc.closeCh != nil {
+		select {
+		case <-vc.closeCh:
+			return net.ErrClosed
+		default:
+		}
 	}
 
 	now := time.Now()
@@ -287,12 +313,16 @@ func (vc *Conn) waitSeedSlot() error {
 
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
-	select {
-	case <-vc.closeCh:
-		return net.ErrClosed
-	case <-timer.C:
-		return nil
+	if vc.closeCh != nil {
+		select {
+		case <-vc.closeCh:
+			return net.ErrClosed
+		case <-timer.C:
+			return nil
+		}
 	}
+	<-timer.C
+	return nil
 }
 
 func (vc *Conn) markSeedWrite() {

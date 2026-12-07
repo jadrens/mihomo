@@ -16,11 +16,12 @@ import (
 
 type Conn struct {
 	N.ExtendedConn
-	dst      *DstAddr
-	id       uuid.UUID
-	addons   *Addons
-	received bool
-	sent     bool
+	dst         *DstAddr
+	id          uuid.UUID
+	addons      *Addons
+	addonsBytes []byte
+	received    bool
+	sent        bool
 }
 
 func (vc *Conn) Read(b []byte) (int, error) {
@@ -57,6 +58,7 @@ func (vc *Conn) Write(p []byte) (int, error) {
 
 func (vc *Conn) WriteBuffer(buffer *buf.Buffer) error {
 	if !vc.sent {
+		defer buffer.Release()
 		if err := vc.sendRequest(buffer.Bytes()); err != nil {
 			return err
 		}
@@ -68,8 +70,8 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) error {
 }
 
 func (vc *Conn) sendRequest(p []byte) (err error) {
-	var addonsBytes []byte
-	if vc.addons != nil {
+	addonsBytes := vc.addonsBytes
+	if addonsBytes == nil && vc.addons != nil {
 		addonsBytes, err = proto.Marshal(vc.addons)
 		if err != nil {
 			return
@@ -143,8 +145,16 @@ func (vc *Conn) Upstream() any {
 	return vc.ExtendedConn
 }
 
+func (vc *Conn) ReaderPossiblyReplaceable() bool {
+	return true
+}
+
 func (vc *Conn) ReaderReplaceable() bool {
 	return vc.received
+}
+
+func (vc *Conn) WriterPossiblyReplaceable() bool {
+	return true
 }
 
 func (vc *Conn) WriterReplaceable() bool {
@@ -161,6 +171,7 @@ func newConn(conn net.Conn, client *Client, dst *DstAddr, disableXTLS bool) (net
 		ExtendedConn: N.NewExtendedConn(conn),
 		id:           client.uuid,
 		addons:       client.Addons,
+		addonsBytes:  client.addonsBytes,
 		dst:          dst,
 	}
 

@@ -134,7 +134,7 @@ func TestInspectFirstWriteAndMaskECH(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pt, err := aead.Open(nil, nonce, ext[42:42+pLen], aad)
+	pt, err := aead.Open(nil, nonce[:], ext[42:42+pLen], aad)
 	if err != nil {
 		t.Fatalf("AEAD open failed: %v", err)
 	}
@@ -252,5 +252,29 @@ func TestClassifyServerHelloAndHRRMihomo(t *testing.T) {
 	emptySNI := buildTestECHClientHello("", true, echTLSExtension{typ: echExtServerName, data: []byte{0, 0}})
 	if _, err := parseECHClientHello(emptySNI); err == nil {
 		t.Fatal("expected empty SNI list rejection")
+	}
+}
+
+func BenchmarkMihomoMaskECHClientHello(b *testing.B) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		b.Fatal(err)
+	}
+	serverPub := priv.PublicKey()
+	salt := DeriveECHSpliceSalt("bench-secret-0123456789abcdef")
+	raw := buildTestECHClientHello("origin.example.com", true)
+	target := ECHSpliceTarget{AddrType: ECHAtypDomain, Domain: "origin.example.com", Port: 443}
+	now := time.Now()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ch, err := parseECHClientHello(raw)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := MaskECHClientHelloParsed(ch, serverPub, salt[:], "cover.example.com", target, now); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

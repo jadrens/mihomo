@@ -68,6 +68,12 @@ func ResetCertificate() {
 }
 
 func GetCertPool() *x509.CertPool {
+	mutex.RLock()
+	pool := globalCertPool
+	mutex.RUnlock()
+	if pool != nil {
+		return pool
+	}
 	mutex.Lock()
 	defer mutex.Unlock()
 	if globalCertPool == nil {

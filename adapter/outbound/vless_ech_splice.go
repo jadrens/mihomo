@@ -10,10 +10,12 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/buf"
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/common/pool"
 	"github.com/metacubex/mihomo/component/resolver"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
@@ -25,7 +27,8 @@ import (
 
 const (
 	echNonTLS13TTL              = 10 * time.Minute
-	echSkipSpliceTTL            = 30 * time.Second
+	echSkipSpliceBaseTTL        = 30 * time.Second
+	echSkipSpliceMaxTTL         = 10 * time.Minute
 	echNonTLS13MaxEntries       = 4096
 	echSpliceProbeTimeout       = 10 * time.Second
 	echServerFirstFallbackDelay = 200 * time.Millisecond
@@ -35,6 +38,17 @@ const (
 	echBreakerBaseOpen          = 30 * time.Second
 	echBreakerMaxOpen           = 5 * time.Minute
 )
+
+var echSkipSpliceTTL = echSkipSpliceBaseTTL
+
+func isKnownNonTLSPort(port uint16) bool {
+	switch port {
+	case 21, 22, 23, 25, 80, 110, 143, 587, 3306, 5432, 6379, 11211, 27017:
+		return true
+	default:
+		return false
+	}
+}
 
 type echNonTLS13Key struct {
 	atyp byte
@@ -46,10 +60,17 @@ func (k echNonTLS13Key) String() string {
 	return fmt.Sprintf("%d:%s:%d", k.atyp, k.addr, k.port)
 }
 
+type echCacheEntry struct {
+	expUnix int64
+	backoff time.Duration
+}
+
 type echNonTLS13Cache struct {
+	count   atomic.Int32
 	mu      sync.RWMutex
 	ttl     time.Duration
-	entries map[echNonTLS13Key]time.Time
+	maxTTL  time.Duration
+	entries map[echNonTLS13Key]echCacheEntry
 }
 
 func newECHNonTLS13Cache(ttl time.Duration) *echNonTLS13Cache {
@@ -58,7 +79,8 @@ func newECHNonTLS13Cache(ttl time.Duration) *echNonTLS13Cache {
 	}
 	return &echNonTLS13Cache{
 		ttl:     ttl,
-		entries: make(map[echNonTLS13Key]time.Time),
+		maxTTL:  echSkipSpliceMaxTTL,
+		entries: make(map[echNonTLS13Key]echCacheEntry),
 	}
 }
 
@@ -78,19 +100,21 @@ func echTargetCacheKey(target tlsC.ECHSpliceTarget) echNonTLS13Key {
 }
 
 func (c *echNonTLS13Cache) has(key echNonTLS13Key, now time.Time) bool {
-	if c == nil {
+	if c == nil || c.count.Load() == 0 {
 		return false
 	}
+	nowNano := now.UnixNano()
 	c.mu.RLock()
-	exp, ok := c.entries[key]
+	ent, ok := c.entries[key]
 	c.mu.RUnlock()
 	if !ok {
 		return false
 	}
-	if !now.Before(exp) {
+	if nowNano >= ent.expUnix {
 		c.mu.Lock()
-		if curExp, stillOK := c.entries[key]; stillOK && !now.Before(curExp) {
+		if curEnt, stillOK := c.entries[key]; stillOK && nowNano >= curEnt.expUnix {
 			delete(c.entries, key)
+			c.count.Store(int32(len(c.entries)))
 		}
 		c.mu.Unlock()
 		return false
@@ -99,14 +123,23 @@ func (c *echNonTLS13Cache) has(key echNonTLS13Key, now time.Time) bool {
 }
 
 func (c *echNonTLS13Cache) mark(key echNonTLS13Key, now time.Time) {
+	c.markWithBackoff(key, now, false)
+}
+
+func (c *echNonTLS13Cache) markBackoff(key echNonTLS13Key, now time.Time) {
+	c.markWithBackoff(key, now, true)
+}
+
+func (c *echNonTLS13Cache) markWithBackoff(key echNonTLS13Key, now time.Time, useBackoff bool) {
 	if c == nil {
 		return
 	}
+	nowNano := now.UnixNano()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.entries) >= echNonTLS13MaxEntries {
-		for k, exp := range c.entries {
-			if !now.Before(exp) {
+		for k, ent := range c.entries {
+			if nowNano >= ent.expUnix {
 				delete(c.entries, k)
 			}
 		}
@@ -123,7 +156,31 @@ func (c *echNonTLS13Cache) mark(key echNonTLS13Key, now time.Time) {
 	if ttl <= 0 {
 		ttl = echNonTLS13TTL
 	}
-	c.entries[key] = now.Add(ttl)
+	if useBackoff {
+		if prev, ok := c.entries[key]; ok && prev.backoff > 0 {
+			ttl = prev.backoff * 2
+		}
+		if c.maxTTL > 0 && ttl > c.maxTTL {
+			ttl = c.maxTTL
+		}
+	}
+	c.entries[key] = echCacheEntry{
+		expUnix: nowNano + ttl.Nanoseconds(),
+		backoff: ttl,
+	}
+	c.count.Store(int32(len(c.entries)))
+}
+
+func (c *echNonTLS13Cache) clear(key echNonTLS13Key) {
+	if c == nil || c.count.Load() == 0 {
+		return
+	}
+	c.mu.Lock()
+	if _, ok := c.entries[key]; ok {
+		delete(c.entries, key)
+		c.count.Store(int32(len(c.entries)))
+	}
+	c.mu.Unlock()
 }
 
 type echCircuitBreaker struct {
@@ -426,6 +483,14 @@ func (v *Vless) dialECHSplice(ctx context.Context, metadata *C.Metadata) (C.Conn
 		return NewConn(c, v), nil
 	}
 
+	if isKnownNonTLSPort(target.Port) {
+		c, err := v.dialStandardRealityFallback(ctx, metadata, false)
+		if err != nil {
+			return nil, err
+		}
+		return NewConn(c, v), nil
+	}
+
 	now := time.Now()
 	key := echTargetCacheKey(target)
 	if v.echCB.isOpen(now) || v.skipSplice.has(key, now) {
@@ -516,7 +581,6 @@ func newECHSpliceConn(
 		closeCancel: closeCancel,
 		closedCh:    make(chan struct{}),
 		initDone:    make(chan struct{}),
-		deadlineCh:  make(chan struct{}),
 	}
 }
 
@@ -651,6 +715,9 @@ func (c *echSpliceConn) Write(p []byte) (int, error) {
 		}
 		return len(p), nil
 	}
+	if verdict == tlsC.ECHFirstWriteNonTLS {
+		c.v.skipSplice.markBackoff(c.targetKey, time.Now())
+	}
 
 	disableXTLS := verdict == tlsC.ECHFirstWriteTLSNon13
 	if err := c.fallbackToStandard(buffered, disableXTLS); err != nil {
@@ -732,7 +799,14 @@ func (c *echSpliceConn) activate(parsed *tlsC.ParsedECHClientHello, origCH, trai
 	}
 
 	_ = rawConn.SetWriteDeadline(time.Now().Add(echSpliceProbeTimeout))
-	if err := writeAllBytes(rawConn, masked); err != nil {
+	var wErr error
+	if len(trailing) > 0 {
+		bufs := net.Buffers{masked, trailing}
+		_, wErr = bufs.WriteTo(rawConn)
+	} else {
+		wErr = writeAllBytes(rawConn, masked)
+	}
+	if wErr != nil {
 		_ = rawConn.Close()
 		c.clearProbingConn()
 		c.mu.Lock()
@@ -744,23 +818,10 @@ func (c *echSpliceConn) activate(parsed *tlsC.ParsedECHClientHello, origCH, trai
 		}
 		return c.fallbackToStandard(origAll, false)
 	}
-	if len(trailing) > 0 {
-		if err := writeAllBytes(rawConn, trailing); err != nil {
-			_ = rawConn.Close()
-			c.clearProbingConn()
-			c.mu.Lock()
-			closed := c.closed
-			c.mu.Unlock()
-			if closed {
-				c.finishInit(nil, echModeClosed, net.ErrClosed)
-				return net.ErrClosed
-			}
-			return c.fallbackToStandard(origAll, false)
-		}
-	}
 
 	_ = rawConn.SetReadDeadline(time.Now().Add(echSpliceProbeTimeout))
-	var shBuf [16384 + 5]byte
+	shPool := pool.Get(16384 + 5)
+	shBuf := shPool[:16384+5]
 	total := 0
 	var kind tlsC.ServerHelloKind
 	var rerr error
@@ -783,6 +844,7 @@ func (c *echSpliceConn) activate(parsed *tlsC.ParsedECHClientHello, origCH, trai
 	closed := c.closed
 	c.mu.Unlock()
 	if closed {
+		_ = pool.Put(shPool)
 		_ = rawConn.Close()
 		c.clearProbingConn()
 		c.finishInit(nil, echModeClosed, net.ErrClosed)
@@ -792,29 +854,38 @@ func (c *echSpliceConn) activate(parsed *tlsC.ParsedECHClientHello, origCH, trai
 	switch kind {
 	case tlsC.SHTLS13:
 		_ = rawConn.SetDeadline(time.Time{})
+		shCopy := make([]byte, total)
+		copy(shCopy, shBuf[:total])
+		_ = pool.Put(shPool)
+		c.v.skipSplice.clear(c.targetKey)
 		c.mu.Lock()
-		c.pendingRead = append([]byte(nil), shBuf[:total]...)
+		c.pendingRead = shCopy
 		c.pendingOff = 0
 		c.postSH.splicedAt = time.Now()
 		c.mu.Unlock()
 		c.finishInit(rawConn, echModeSpliced, nil)
-		log.Debugln("[REALITY ECH-Splice] %s -> TLS 1.3 direct splice active", c.metadata.RemoteAddress())
+		if log.Level() == log.DEBUG {
+			log.Debugln("[REALITY ECH-Splice] %s -> TLS 1.3 direct splice active", c.metadata.RemoteAddress())
+		}
 		return nil
 	case tlsC.SHHRR, tlsC.SHAlert:
+		_ = pool.Put(shPool)
 		_ = rawConn.Close()
 		c.clearProbingConn()
 		return c.fallbackToStandard(origAll, false)
 	case tlsC.SHNonTLS13:
+		_ = pool.Put(shPool)
 		_ = rawConn.Close()
 		c.clearProbingConn()
 		c.v.nonTLS13.mark(c.targetKey, time.Now())
 		return c.fallbackToStandard(origAll, true)
 	default:
+		_ = pool.Put(shPool)
 		_ = rawConn.Close()
 		c.clearProbingConn()
 		if total == 0 && errors.Is(rerr, io.EOF) {
-			// Ambiguous 0-byte close: brief skipSplice cooldown without disabling Vision XTLS or poisoning nonTLS13.
-			c.v.skipSplice.mark(c.targetKey, time.Now())
+			// Ambiguous 0-byte close: brief skipSplice cooldown with backoff without disabling Vision XTLS or poisoning nonTLS13.
+			c.v.skipSplice.markBackoff(c.targetKey, time.Now())
 			return c.fallbackToStandard(origAll, false)
 		}
 		// Timeout or transient error before ServerHello: fallback without tainting cache.
@@ -909,6 +980,9 @@ func (c *echSpliceConn) triggerServerFirstFallback() error {
 	buffered := c.firstBuf
 	c.firstBuf = nil
 	c.mu.Unlock()
+	if len(buffered) == 0 {
+		c.v.skipSplice.markBackoff(c.targetKey, time.Now())
+	}
 
 	return c.fallbackToStandard(buffered, false)
 }

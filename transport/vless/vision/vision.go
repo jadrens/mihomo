@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"sync"
 	"unsafe"
 
 	N "github.com/metacubex/mihomo/common/net"
@@ -24,6 +25,15 @@ import (
 var ErrNotHandshakeComplete = errors.New("tls connection not handshake complete")
 var ErrNotTLS13 = errors.New("XTLS Vision based on TLS 1.3 outer connection")
 
+type tlsFieldOffsets struct {
+	inputOffset    uintptr
+	hasInput       bool
+	rawInputOffset uintptr
+	hasRawInput    bool
+}
+
+var tlsFieldOffsetCache sync.Map
+
 func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error) {
 	c := &Conn{
 		ExtendedReader:             N.NewExtendedReader(conn),
@@ -35,7 +45,6 @@ func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error)
 		readFilterUUID:             true,
 		writeFilterApplicationData: true,
 		writeOnceUserUUID:          userUUID.Bytes(),
-		closeCh:                    make(chan struct{}),
 	}
 	var t reflect.Type
 	var p unsafe.Pointer
@@ -104,11 +113,25 @@ func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error)
 		}
 	}
 
-	if i, ok := t.FieldByName("input"); ok {
-		c.input = (*bytes.Reader)(unsafe.Add(p, i.Offset))
+	var offsets tlsFieldOffsets
+	if v, ok := tlsFieldOffsetCache.Load(t); ok {
+		offsets = v.(tlsFieldOffsets)
+	} else {
+		if i, ok := t.FieldByName("input"); ok {
+			offsets.inputOffset = i.Offset
+			offsets.hasInput = true
+		}
+		if r, ok := t.FieldByName("rawInput"); ok {
+			offsets.rawInputOffset = r.Offset
+			offsets.hasRawInput = true
+		}
+		tlsFieldOffsetCache.Store(t, offsets)
 	}
-	if r, ok := t.FieldByName("rawInput"); ok {
-		c.rawInput = (*bytes.Buffer)(unsafe.Add(p, r.Offset))
+	if offsets.hasInput {
+		c.input = (*bytes.Reader)(unsafe.Add(p, offsets.inputOffset))
+	}
+	if offsets.hasRawInput {
+		c.rawInput = (*bytes.Buffer)(unsafe.Add(p, offsets.rawInputOffset))
 	}
 	return c, nil
 }

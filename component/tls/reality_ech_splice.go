@@ -65,9 +65,10 @@ func DeriveECHSpliceSalt(secret string) [32]byte {
 	return sha256.Sum256([]byte("xray-reality-ech-splice-v2:" + secret))
 }
 
-func deriveECHAEAD(shared, salt, ephPub, serverPub []byte, cfgID byte) (cipher.AEAD, []byte, error) {
-	info := make([]byte, 0, 31+32+32+1)
-	info = append(info, "xray-reality-ech-splice-v2-aead"...)
+func deriveECHAEAD(shared, salt, ephPub, serverPub []byte, cfgID byte) (cipher.AEAD, [12]byte, error) {
+	var nonce [12]byte
+	var infoBuf [96]byte
+	info := append(infoBuf[:0], "xray-reality-ech-splice-v2-aead"...)
 	info = append(info, ephPub...)
 	info = append(info, serverPub...)
 	info = append(info, cfgID)
@@ -75,33 +76,41 @@ func deriveECHAEAD(shared, salt, ephPub, serverPub []byte, cfgID byte) (cipher.A
 	r := hkdf.New(sha256.New, shared, salt, info)
 	var keyMaterial [28]byte
 	if _, err := io.ReadFull(r, keyMaterial[:]); err != nil {
-		return nil, nil, err
+		return nil, nonce, err
 	}
 	block, err := aes.NewCipher(keyMaterial[:16])
 	if err != nil {
-		return nil, nil, err
+		return nil, nonce, err
 	}
 	aead, err := cipher.NewGCM(block)
 	if err != nil {
-		return nil, nil, err
+		return nil, nonce, err
 	}
-	nonce := make([]byte, 12)
-	copy(nonce, keyMaterial[16:28])
+	copy(nonce[:], keyMaterial[16:28])
 	return aead, nonce, nil
 }
 
-func buildECHOuterAAD(rawRecord []byte, echExtDataOffset, payloadLen int) ([]byte, error) {
+func buildECHOuterAADInto(dst, rawRecord []byte, echExtDataOffset, payloadLen int) ([]byte, error) {
 	start := echExtDataOffset + echExtHeaderLen
 	end := start + payloadLen
 	if echExtDataOffset < 0 || payloadLen < 0 || end > len(rawRecord) {
 		return nil, errors.New("ECH payload bounds out of range")
 	}
-	aad := make([]byte, len(rawRecord))
+	var aad []byte
+	if len(rawRecord) <= cap(dst) {
+		aad = dst[:len(rawRecord)]
+	} else {
+		aad = make([]byte, len(rawRecord))
+	}
 	copy(aad, rawRecord)
 	for i := start; i < end; i++ {
 		aad[i] = 0
 	}
 	return aad, nil
+}
+
+func buildECHOuterAAD(rawRecord []byte, echExtDataOffset, payloadLen int) ([]byte, error) {
+	return buildECHOuterAADInto(nil, rawRecord, echExtDataOffset, payloadLen)
 }
 
 // ECHSpliceTarget identifies the destination carried inside the ECH extension.
@@ -127,6 +136,7 @@ type ParsedECHClientHello struct {
 	cipherSuites    []byte
 	compression     []byte
 	extensions      []echTLSExtension
+	extBuf          [24]echTLSExtension
 	sni             string
 	sniExtIdx       int
 	echExtIdx       int
@@ -136,6 +146,13 @@ type ParsedECHClientHello struct {
 }
 
 type parsedECHClientHello = ParsedECHClientHello
+
+func insertECHTLSExtension(exts []echTLSExtension, idx int, ext echTLSExtension) []echTLSExtension {
+	exts = append(exts, echTLSExtension{})
+	copy(exts[idx+1:], exts[idx:])
+	exts[idx] = ext
+	return exts
+}
 
 func parseECHClientHello(record []byte) (*ParsedECHClientHello, error) {
 	if len(record) < 5 {
@@ -166,6 +183,7 @@ func parseECHClientHello(record []byte) (*ParsedECHClientHello, error) {
 		sniExtIdx: -1,
 		echExtIdx: -1,
 	}
+	ch.extensions = ch.extBuf[:0]
 	copy(ch.random[:], body[2:34])
 	pos := 34
 
@@ -177,7 +195,7 @@ func parseECHClientHello(record []byte) (*ParsedECHClientHello, error) {
 	if pos+sidLen > len(body) {
 		return nil, errors.New("truncated session ID")
 	}
-	ch.sessionID = append([]byte(nil), body[pos:pos+sidLen]...)
+	ch.sessionID = body[pos : pos+sidLen]
 	pos += sidLen
 
 	if pos+2 > len(body) {
@@ -188,7 +206,7 @@ func parseECHClientHello(record []byte) (*ParsedECHClientHello, error) {
 	if csLen < 2 || csLen%2 != 0 || pos+csLen > len(body) {
 		return nil, errors.New("invalid cipher suites")
 	}
-	ch.cipherSuites = append([]byte(nil), body[pos:pos+csLen]...)
+	ch.cipherSuites = body[pos : pos+csLen]
 	pos += csLen
 
 	if pos >= len(body) {
@@ -199,7 +217,7 @@ func parseECHClientHello(record []byte) (*ParsedECHClientHello, error) {
 	if compLen < 1 || pos+compLen > len(body) {
 		return nil, errors.New("invalid compression methods")
 	}
-	ch.compression = append([]byte(nil), body[pos:pos+compLen]...)
+	ch.compression = body[pos : pos+compLen]
 	pos += compLen
 
 	if pos == len(body) {
@@ -225,7 +243,7 @@ func parseECHClientHello(record []byte) (*ParsedECHClientHello, error) {
 		if pos+extLen > end {
 			return nil, errors.New("truncated extension data")
 		}
-		data := append([]byte(nil), body[pos:pos+extLen]...)
+		data := body[pos : pos+extLen]
 		pos += extLen
 
 		idx := len(ch.extensions)
@@ -262,16 +280,8 @@ func parseECHClientHello(record []byte) (*ParsedECHClientHello, error) {
 
 func (ch *ParsedECHClientHello) clone() *ParsedECHClientHello {
 	cp := *ch
-	cp.sessionID = append([]byte(nil), ch.sessionID...)
-	cp.cipherSuites = append([]byte(nil), ch.cipherSuites...)
-	cp.compression = append([]byte(nil), ch.compression...)
-	cp.extensions = make([]echTLSExtension, len(ch.extensions))
-	for i, ext := range ch.extensions {
-		cp.extensions[i] = echTLSExtension{
-			typ:  ext.typ,
-			data: append([]byte(nil), ext.data...),
-		}
-	}
+	cp.extensions = cp.extBuf[:0]
+	cp.extensions = append(cp.extensions, ch.extensions...)
 	return &cp
 }
 
@@ -594,7 +604,8 @@ func MaskECHClientHelloParsed(chIn *ParsedECHClientHello, serverPub *ecdh.Public
 		origECH = ch.extensions[ch.echExtIdx].data
 	}
 
-	pt := make([]byte, 0, 128)
+	var ptStack [256]byte
+	pt := ptStack[:0]
 	pt = append(pt, echPayloadVersion)
 	var tsBuf [8]byte
 	binary.BigEndian.PutUint64(tsBuf[:], uint64(now.UnixMilli()))
@@ -627,7 +638,18 @@ func MaskECHClientHelloParsed(chIn *ParsedECHClientHello, serverPub *ecdh.Public
 	targetCTLen := computeRFC9849CTLen(len(pt) + 2)
 	padLen := (targetCTLen - 16) - (len(pt) + 2)
 	if padLen > 0 {
-		pt = append(pt, make([]byte, padLen)...)
+		oldLen := len(pt)
+		need := oldLen + padLen + 2
+		if need <= cap(pt) {
+			pt = pt[:oldLen+padLen]
+			for i := oldLen; i < oldLen+padLen; i++ {
+				pt[i] = 0
+			}
+		} else {
+			ext := make([]byte, need)
+			copy(ext, pt)
+			pt = ext[:oldLen+padLen]
+		}
 	}
 	binary.BigEndian.PutUint16(u16[:], uint16(padLen))
 	pt = append(pt, u16[:]...)
@@ -659,11 +681,7 @@ func MaskECHClientHelloParsed(chIn *ParsedECHClientHello, serverPub *ecdh.Public
 		ch.extensions[ch.sniExtIdx].data = outerSNIData
 	} else {
 		insertAt := findSyntheticSNIInsertIdx(ch.extensions)
-		updated := make([]echTLSExtension, 0, len(ch.extensions)+1)
-		updated = append(updated, ch.extensions[:insertAt]...)
-		updated = append(updated, echTLSExtension{typ: echExtServerName, data: outerSNIData})
-		updated = append(updated, ch.extensions[insertAt:]...)
-		ch.extensions = updated
+		ch.extensions = insertECHTLSExtension(ch.extensions, insertAt, echTLSExtension{typ: echExtServerName, data: outerSNIData})
 		effectiveSNIIdx = insertAt
 		if ch.echExtIdx >= insertAt {
 			ch.echExtIdx++
@@ -683,26 +701,23 @@ func MaskECHClientHelloParsed(chIn *ParsedECHClientHello, serverPub *ecdh.Public
 		ch.extensions[ch.echExtIdx].data = echExt
 	} else {
 		echInsertAt := findECHInsertIdx(ch.extensions, effectiveSNIIdx)
-		updated := make([]echTLSExtension, 0, len(ch.extensions)+1)
-		updated = append(updated, ch.extensions[:echInsertAt]...)
-		updated = append(updated, echTLSExtension{typ: echExtEncryptedCH, data: echExt})
-		updated = append(updated, ch.extensions[echInsertAt:]...)
-		ch.extensions = updated
+		ch.extensions = insertECHTLSExtension(ch.extensions, echInsertAt, echTLSExtension{typ: echExtEncryptedCH, data: echExt})
 	}
 
 	outer, echDataOffset, err := ch.serializeWithECHOffset()
 	if err != nil {
 		return nil, err
 	}
-	aad, err := buildECHOuterAAD(outer, echDataOffset, targetCTLen)
+	var aadStack [1024]byte
+	aad, err := buildECHOuterAADInto(aadStack[:], outer, echDataOffset, targetCTLen)
 	if err != nil {
 		return nil, err
 	}
-	ct := aead.Seal(nil, nonce, pt, aad)
+	ctStart := echDataOffset + echExtHeaderLen
+	ct := aead.Seal(outer[ctStart:ctStart], nonce[:], pt, aad)
 	if len(ct) != targetCTLen {
 		return nil, errors.New("unexpected sealed ciphertext length")
 	}
-	copy(outer[echDataOffset+echExtHeaderLen:echDataOffset+echExtHeaderLen+targetCTLen], ct)
 	return outer, nil
 }
 

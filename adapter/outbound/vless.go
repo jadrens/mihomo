@@ -31,7 +31,6 @@ import (
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/quic-go"
-	vmessSing "github.com/metacubex/sing-vmess"
 	"github.com/metacubex/sing-vmess/packetaddr"
 	M "github.com/metacubex/sing/common/metadata"
 	"github.com/metacubex/tls"
@@ -449,9 +448,7 @@ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 			globalID = utils.GlobalID(metadata.SourceAddress())
 		}
 		return NewPacketConn(N.NewThreadSafePacketConn(
-			vmessSing.NewXUDPConn(c,
-				globalID,
-				M.SocksaddrFromNet(metadata.UDPAddr())),
+			vless.NewXUDPConn(c, globalID, metadata.UDPAddr()),
 		), v), nil
 	} else if v.option.PacketAddr {
 		return NewPacketConn(N.NewThreadSafePacketConn(

@@ -273,3 +273,67 @@ func (c *visionTestConn) Write(p []byte) (int, error) {
 func (c *visionTestConn) Close() error {
 	return nil
 }
+
+type closeTrackConn struct {
+	net.Conn
+	closed bool
+}
+
+func (c *closeTrackConn) Write(p []byte) (int, error) { return len(p), nil }
+func (c *closeTrackConn) Read(p []byte) (int, error)  { return 0, nil }
+func (c *closeTrackConn) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestVisionCommandPaddingEndUnwrapAndCloseNotify(t *testing.T) {
+	outer := &closeTrackConn{}
+	raw := &closeTrackConn{}
+	vc := &Conn{
+		Conn:                       outer,
+		netConn:                    raw,
+		ExtendedReader:             N.NewExtendedReader(outer),
+		ExtendedWriter:             N.NewExtendedWriter(outer),
+		readProcess:                false,
+		readLastCommand:            commandPaddingEnd,
+		writeFilterApplicationData: false,
+		writeDirect:                false,
+	}
+
+	if !vc.ReaderReplaceable() || !vc.WriterReplaceable() {
+		t.Fatal("expected ReaderReplaceable and WriterReplaceable true after commandPaddingEnd")
+	}
+	if vc.UpstreamReader() != outer || vc.UpstreamWriter() != outer {
+		t.Fatal("expected UpstreamReader/UpstreamWriter to point to outer Conn on commandPaddingEnd")
+	}
+	if vc.RearHeadroom() != 0 {
+		t.Fatalf("expected RearHeadroom() == 0 after commandPaddingEnd, got %d", vc.RearHeadroom())
+	}
+	if err := vc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !outer.closed || raw.closed {
+		t.Fatalf("expected commandPaddingEnd Close() to close outer TLS (close_notify) instead of raw: outer=%v raw=%v", outer.closed, raw.closed)
+	}
+
+	// Conversely, XTLS direct mode bypasses outer close_notify and closes raw netConn.
+	outer2 := &closeTrackConn{}
+	raw2 := &closeTrackConn{}
+	vcDirect := &Conn{
+		Conn:                       outer2,
+		netConn:                    raw2,
+		readProcess:                false,
+		readLastCommand:            commandPaddingDirect,
+		writeFilterApplicationData: false,
+		writeDirect:                true,
+	}
+	if vcDirect.UpstreamReader() != raw2 || vcDirect.UpstreamWriter() != raw2 {
+		t.Fatal("expected XTLS direct UpstreamReader/Writer to return raw netConn")
+	}
+	if err := vcDirect.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if outer2.closed || !raw2.closed {
+		t.Fatalf("expected direct Close() to close raw netConn directly: outer=%v raw=%v", outer2.closed, raw2.closed)
+	}
+}
