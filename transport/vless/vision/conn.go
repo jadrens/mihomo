@@ -36,6 +36,7 @@ type Conn struct {
 	isTLS                      bool
 	isTLS12orAbove             bool
 	enableXTLS                 bool
+	disableXTLS                bool
 	cipher                     uint16
 	remainingServerHello       uint16
 	readRemainingBuffer        *buf.Buffer
@@ -51,6 +52,12 @@ type Conn struct {
 	seed                       *visionSeed
 	closeOnce                  sync.Once
 	closeCh                    chan struct{}
+}
+
+func (vc *Conn) DisableXTLS() {
+	vc.disableXTLS = true
+	vc.enableXTLS = false
+	vc.packetsToFilter = 0
 }
 
 func (vc *Conn) Read(b []byte) (int, error) {

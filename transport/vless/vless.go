@@ -50,7 +50,12 @@ type Client struct {
 
 // StreamConn return a Conn with net.Conn and DstAddr
 func (c *Client) StreamConn(conn net.Conn, dst *DstAddr) (net.Conn, error) {
-	return newConn(conn, c, dst)
+	return newConn(conn, c, dst, false)
+}
+
+// StreamConnWithOptions returns a Conn with explicit Vision XTLS override control.
+func (c *Client) StreamConnWithOptions(conn net.Conn, dst *DstAddr, disableXTLS bool) (net.Conn, error) {
+	return newConn(conn, c, dst, disableXTLS)
 }
 
 func (c *Client) PacketConn(conn net.Conn, rAddr net.Addr) net.PacketConn {

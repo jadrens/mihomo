@@ -73,7 +73,7 @@ func (vc *Conn) FilterTLS(buffer []byte) (index int) {
 		if bytes.Contains(buffer[i:end], tls13SupportedVersions) {
 			// TLS 1.3 Client Hello
 			cs, ok := tls13CipherSuiteMap[vc.cipher]
-			if ok && cs != "TLS_AES_128_CCM_8_SHA256" {
+			if ok && cs != "TLS_AES_128_CCM_8_SHA256" && !vc.disableXTLS {
 				vc.enableXTLS = true
 			}
 			log.Debugln("XTLS Vision found TLS 1.3, packetLength=%d， CipherSuite=%s", lenP, cs)

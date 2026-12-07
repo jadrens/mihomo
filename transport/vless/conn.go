@@ -156,7 +156,7 @@ func (vc *Conn) NeedHandshake() bool {
 }
 
 // newConn return a Conn instance
-func newConn(conn net.Conn, client *Client, dst *DstAddr) (net.Conn, error) {
+func newConn(conn net.Conn, client *Client, dst *DstAddr, disableXTLS bool) (net.Conn, error) {
 	c := &Conn{
 		ExtendedConn: N.NewExtendedConn(conn),
 		id:           client.uuid,
@@ -173,6 +173,9 @@ func newConn(conn net.Conn, client *Client, dst *DstAddr) (net.Conn, error) {
 			}
 			if client.VisionSeed != nil {
 				visionConn.SetVisionSeed(client.VisionSeed)
+			}
+			if disableXTLS {
+				visionConn.DisableXTLS()
 			}
 			return visionConn, nil
 		}

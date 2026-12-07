@@ -55,6 +55,7 @@ type Vless struct {
 	restlsConfig    *restls.Config
 	jlsConfig       *jls.Config
 	realityConfig   *tlsC.RealityConfig
+	nonTLS13        *echNonTLS13Cache
 }
 
 type VlessOption struct {
@@ -399,6 +400,11 @@ func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
 
 // DialContext implements C.ProxyAdapter
 func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+	if v.realityConfig != nil && v.realityConfig.ECHSpliceSecret != "" &&
+		metadata != nil && metadata.NetWork == C.TCP &&
+		(v.option.Network == "" || v.option.Network == "tcp") {
+		return v.dialECHSplice(ctx, metadata)
+	}
 	c, err := v.dialContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
@@ -558,8 +564,9 @@ func NewVless(option VlessOption) (*Vless, error) {
 			RoutingMark:  option.RoutingMark,
 			Prefer:       option.IPVersion,
 		}),
-		client: client,
-		option: &option,
+		client:   client,
+		option:   &option,
+		nonTLS13: newECHNonTLS13Cache(),
 	}
 	v.dialer = option.NewDialer(v.DialOptions())
 
