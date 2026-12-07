@@ -57,7 +57,6 @@ type Conn struct {
 func (vc *Conn) DisableXTLS() {
 	vc.disableXTLS = true
 	vc.enableXTLS = false
-	vc.packetsToFilter = 0
 }
 
 func (vc *Conn) Read(b []byte) (int, error) {

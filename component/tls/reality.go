@@ -34,6 +34,7 @@ type RealityConfig struct {
 
 	SupportX25519MLKEM768 bool
 	ECHSpliceSecret       string
+	ECHSpliceSalt         [32]byte
 }
 
 func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHelloID, serverName string, realityConfig *RealityConfig) (net.Conn, error) {

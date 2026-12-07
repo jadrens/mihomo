@@ -8,7 +8,6 @@ import (
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	gotls "crypto/tls"
@@ -16,10 +15,12 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
+	"io"
 	"math/big"
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/vless/vision"
+	"golang.org/x/crypto/hkdf"
 )
 
 type mockFakeIPEnhancer struct {
@@ -80,14 +82,12 @@ func buildUnitTLSClientHello(sni string, tls13 bool) []byte {
 }
 
 func makeUnitServerHelloTLS13() []byte {
-	// Minimal well-formed ServerHello + SupportedVersions(0x0304) so ECH server simulation returns >0 bytes.
 	var body bytes.Buffer
 	body.Write([]byte{0x03, 0x03})
 	body.Write(make([]byte, 32))
 	body.WriteByte(32)
 	body.Write(make([]byte, 32))
 	body.Write([]byte{0x13, 0x01, 0x00})
-	// Extensions: supported_versions (0x002b, len 2, 0x0304)
 	body.Write([]byte{0x00, 0x06, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04})
 
 	hsLen := body.Len()
@@ -104,7 +104,6 @@ func makeUnitServerHelloTLS13() []byte {
 
 func verifyOuterECHExtension(t *testing.T, rec []byte, priv *ecdh.PrivateKey, secret, expectedCoverSNI string) {
 	t.Helper()
-	// Quick scan for ECH extension 0xfe0d after cipher suites + compression
 	if len(rec) < 5+4+2+32+1 || rec[0] != 0x16 || rec[5] != 0x01 {
 		t.Fatalf("not a TLS ClientHello record")
 	}
@@ -120,11 +119,21 @@ func verifyOuterECHExtension(t *testing.T, rec []byte, priv *ecdh.PrivateKey, se
 	compLen := int(p[off])
 	off += 1 + compLen + 2
 	extBytes := p[off:]
+	recordPos := 9 + off
 	for len(extBytes) >= 4 {
 		typ := binary.BigEndian.Uint16(extBytes[0:2])
 		dLen := int(binary.BigEndian.Uint16(extBytes[2:4]))
+		dataOffset := recordPos + 4
 		data := extBytes[4 : 4+dLen]
 		if typ == 0xfe0d {
+			if binary.BigEndian.Uint16(data[1:3]) != 0x0001 || binary.BigEndian.Uint16(data[3:5]) != 0x0001 {
+				t.Fatalf("unexpected ECH ciphersuite kdf=0x%04x aead=0x%04x",
+					binary.BigEndian.Uint16(data[1:3]), binary.BigEndian.Uint16(data[3:5]))
+			}
+			pLen := int(binary.BigEndian.Uint16(data[40:42]))
+			if pLen < 144 || (pLen-16)%32 != 0 {
+				t.Fatalf("RFC 9849 length check failed: pLen=%d", pLen)
+			}
 			ephPub, err := ecdh.X25519().NewPublicKey(data[8:40])
 			if err != nil {
 				t.Fatal(err)
@@ -133,38 +142,30 @@ func verifyOuterECHExtension(t *testing.T, rec []byte, priv *ecdh.PrivateKey, se
 			if err != nil {
 				t.Fatal(err)
 			}
-			sh := sha256.New()
-			sh.Write([]byte("reality-ech-splice-v1"))
-			sh.Write([]byte(secret))
-			salt := sh.Sum(nil)
-			prkMac := hmac.New(sha256.New, salt)
-			prkMac.Write(shared)
-			prk := prkMac.Sum(nil)
-			var info bytes.Buffer
-			info.WriteString("reality-ech-splice-v1")
-			info.Write(data[8:40])
-			info.Write(priv.PublicKey().Bytes())
-			info.Write(data[0:8])
-			t1Mac := hmac.New(sha256.New, prk)
-			t1Mac.Write(info.Bytes())
-			t1Mac.Write([]byte{0x01})
-			t1 := t1Mac.Sum(nil)
-			t2Mac := hmac.New(sha256.New, prk)
-			t2Mac.Write(t1)
-			t2Mac.Write(info.Bytes())
-			t2Mac.Write([]byte{0x02})
-			t2 := t2Mac.Sum(nil)
-			block, _ := aes.NewCipher(t1)
+			salt := tlsC.DeriveECHSpliceSalt(secret)
+			info := make([]byte, 0, 31+32+32+1)
+			info = append(info, "xray-reality-ech-splice-v2-aead"...)
+			info = append(info, data[8:40]...)
+			info = append(info, priv.PublicKey().Bytes()...)
+			info = append(info, data[5])
+			r := hkdf.New(sha256.New, shared, salt[:], info)
+			var km [28]byte
+			if _, err := io.ReadFull(r, km[:]); err != nil {
+				t.Fatal(err)
+			}
+			block, _ := aes.NewCipher(km[:16])
 			gcm, _ := cipher.NewGCM(block)
-			aad := append([]byte(expectedCoverSNI), 0x00)
-			aad = append(aad, data[0:8]...)
-			pLen := int(binary.BigEndian.Uint16(data[40:42]))
-			if _, err := gcm.Open(nil, t2[:12], data[42:42+pLen], aad); err != nil {
-				t.Fatalf("failed to decrypt outer ECH payload: %v", err)
+			aad := append([]byte(nil), rec...)
+			for i := dataOffset + 42; i < dataOffset+42+pLen; i++ {
+				aad[i] = 0
+			}
+			if _, err := gcm.Open(nil, km[16:28], data[42:42+pLen], aad); err != nil {
+				t.Fatalf("failed to decrypt outer Wire v2 ECH payload: %v", err)
 			}
 			return
 		}
 		extBytes = extBytes[4+dLen:]
+		recordPos += 4 + dLen
 	}
 	t.Fatal("wire ClientHello missing 0xfe0d ECH extension")
 }
@@ -205,35 +206,53 @@ func newTestVlessWithECH(t *testing.T, serverAddr, secret string) (*Vless, *ecdh
 }
 
 func TestVlessECHSpliceRequiresFakeIP(t *testing.T) {
-	v, _ := newTestVlessWithECH(t, "127.0.0.1:12345", "sec-1")
+	v, _ := newTestVlessWithECH(t, "127.0.0.1:12345", "splice-secret-01")
 
 	withMockEnhancer(t, &mockFakeIPEnhancer{fakeIP: false})
-	if _, ok, _ := v.resolveECHSpliceTarget(&C.Metadata{Host: "example.com", DstPort: 443}); ok {
+	if _, ok, _, _ := v.resolveECHSpliceTarget(&C.Metadata{Host: "example.com", DstPort: 443}); ok {
 		t.Fatal("expected FakeIP disabled to reject ECH splice")
 	}
 
-	withMockEnhancer(t, &mockFakeIPEnhancer{fakeIP: true, prefix: netip.MustParsePrefix("198.18.0.0/15")})
-	if _, ok, _ := v.resolveECHSpliceTarget(&C.Metadata{
+	withMockEnhancer(t, &mockFakeIPEnhancer{fakeIP: true, prefix: netip.MustParsePrefix("28.0.0.0/24")})
+	if _, ok, _, _ := v.resolveECHSpliceTarget(&C.Metadata{
 		Host:    "example.com",
 		DstPort: 443,
 		DNSMode: C.DNSMapping,
 	}); ok {
 		t.Fatal("expected redir-host DNSMapping to reject ECH splice")
 	}
-	if _, ok, _ := v.resolveECHSpliceTarget(&C.Metadata{
-		DstIP:   netip.MustParseAddr("198.18.0.5"),
+	if _, ok, hardBlock, _ := v.resolveECHSpliceTarget(&C.Metadata{
+		DstIP:   netip.MustParseAddr("28.0.0.5"),
 		DstPort: 443,
 		DNSMode: C.DNSFakeIP,
-	}); ok {
-		t.Fatal("expected unresolved FakeIP without Host to be rejected")
+	}); ok || !hardBlock {
+		t.Fatalf("expected unresolved FakeIP DstIP to hard-block: ok=%v hardBlock=%v", ok, hardBlock)
 	}
-	target, ok, reason := v.resolveECHSpliceTarget(&C.Metadata{
+	if _, ok, hardBlock, _ := v.resolveECHSpliceTarget(&C.Metadata{
+		Host:    "28.0.0.5",
+		DstPort: 443,
+		DNSMode: C.DNSFakeIP,
+	}); ok || !hardBlock {
+		t.Fatalf("expected unresolved FakeIP Host string to hard-block: ok=%v hardBlock=%v", ok, hardBlock)
+	}
+
+	// Verify DialContext fails closed without touching network on unresolved FakeIP.
+	if _, err := v.DialContext(context.Background(), &C.Metadata{
+		NetWork: C.TCP,
+		Host:    "28.0.0.5",
+		DstPort: 443,
+		DNSMode: C.DNSFakeIP,
+	}); err == nil {
+		t.Fatal("expected DialContext to fail-closed on unresolved FakeIP")
+	}
+
+	target, ok, hardBlock, reason := v.resolveECHSpliceTarget(&C.Metadata{
 		Host:    "www.google.com",
 		DstPort: 443,
 		DNSMode: C.DNSFakeIP,
 	})
-	if !ok || target.AddrType != tlsC.ECHAtypDomain || target.Domain != "www.google.com" {
-		t.Fatalf("unexpected resolve result ok=%v target=%+v reason=%s", ok, target, reason)
+	if !ok || hardBlock || target.AddrType != tlsC.ECHAtypDomain || target.Domain != "www.google.com" {
+		t.Fatalf("unexpected resolve result ok=%v hardBlock=%v target=%+v reason=%s", ok, hardBlock, target, reason)
 	}
 }
 
@@ -263,6 +282,17 @@ func TestVlessECHSpliceFlowAndDowngradeFallback(t *testing.T) {
 			}
 			go func(conn net.Conn) {
 				defer conn.Close()
+				mu.Lock()
+				curMode := mode
+				mu.Unlock()
+
+				if curMode == "stall-probe" {
+					buf := make([]byte, 8192)
+					_, _ = conn.Read(buf)
+					time.Sleep(2 * time.Second)
+					return
+				}
+
 				buf := make([]byte, 8192)
 				n, err := conn.Read(buf)
 				if err != nil || n == 0 {
@@ -270,7 +300,6 @@ func TestVlessECHSpliceFlowAndDowngradeFallback(t *testing.T) {
 				}
 				rec := append([]byte(nil), buf[:n]...)
 				mu.Lock()
-				curMode := mode
 				attempts = append(attempts, rec)
 				mu.Unlock()
 
@@ -283,14 +312,13 @@ func TestVlessECHSpliceFlowAndDowngradeFallback(t *testing.T) {
 						_, _ = conn.Write(append([]byte("ECHO:"), echoBuf[:m]...))
 					}
 				case "abort-tls12":
-					// Simulate target non-TLS1.3: return 0 downstream bytes and close.
 					return
 				}
 			}(c)
 		}
 	}()
 
-	// 1. Successful TLS 1.3 ECH-Splice connection.
+	// 1. Successful TLS 1.3 ECH-Splice connection + N.Relay Replaceable verification.
 	ctx := context.Background()
 	meta13 := &C.Metadata{
 		NetWork: C.TCP,
@@ -306,11 +334,38 @@ func TestVlessECHSpliceFlowAndDowngradeFallback(t *testing.T) {
 	if _, err := conn13.Write(ch13); err != nil {
 		t.Fatalf("Write CH13: %v", err)
 	}
+	// Before pendingRead (ServerHello) is drained, WriterReplaceable+Upstream must already work
+	// while ReaderReplaceable stays false.
+	var sc *echSpliceConn
+	cur := any(conn13)
+	for i := 0; i < 8 && cur != nil; i++ {
+		if c, ok := cur.(*echSpliceConn); ok {
+			sc = c
+			break
+		}
+		if u, ok := cur.(interface{ Upstream() any }); ok {
+			cur = u.Upstream()
+		} else {
+			break
+		}
+	}
+	if sc == nil {
+		t.Fatal("failed to unwrap *echSpliceConn")
+	}
+	if !sc.WriterReplaceable() || sc.Upstream() == nil || sc.ReaderReplaceable() {
+		t.Fatalf("pendingRead invariant failed: WriterReplaceable=%v Upstream=%v ReaderReplaceable=%v",
+			sc.WriterReplaceable(), sc.Upstream() != nil, sc.ReaderReplaceable())
+	}
+
 	resp := make([]byte, 128)
 	n, err := conn13.Read(resp)
 	if err != nil || n == 0 {
 		t.Fatalf("Read ServerHello: %v", err)
 	}
+	if !sc.ReaderReplaceable() || !sc.WriterReplaceable() || sc.Upstream() == nil {
+		t.Fatalf("expected ReaderReplaceable/WriterReplaceable/Upstream ready after ServerHello drain")
+	}
+
 	_, _ = conn13.Write([]byte("app-data"))
 	n, err = conn13.Read(resp)
 	if err != nil || string(resp[:n]) != "ECHO:app-data" {
@@ -350,10 +405,85 @@ func TestVlessECHSpliceFlowAndDowngradeFallback(t *testing.T) {
 
 	mu.Lock()
 	numAttempts := len(attempts)
+	mode = "stall-probe"
 	mu.Unlock()
-	// Attempt 1 = masked ECH splice, Attempt 2 = fallback REALITY handshake!
 	if numAttempts < 2 {
 		t.Fatalf("expected at least 2 wire attempts (splice + REALITY fallback), got %d", numAttempts)
+	}
+
+	// 3. Close() during stalled probe aborts quickly without poisoning nonTLS13 cache.
+	metaStall := &C.Metadata{
+		NetWork: C.TCP,
+		Host:    "stall.example.com",
+		DstPort: 443,
+		DNSMode: C.DNSFakeIP,
+	}
+	connStall, err := v.DialContext(ctx, metaStall)
+	if err != nil {
+		t.Fatalf("DialContext stall: %v", err)
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, wErr := connStall.Write(ch13)
+		writeDone <- wErr
+	}()
+	time.Sleep(50 * time.Millisecond)
+	closeStart := time.Now()
+	_ = connStall.Close()
+	<-writeDone
+	if time.Since(closeStart) > 500*time.Millisecond {
+		t.Fatalf("Close() did not abort stalled probe promptly (%v)", time.Since(closeStart))
+	}
+	keyStall := echTargetCacheKey(tlsC.ECHSpliceTarget{AddrType: tlsC.ECHAtypDomain, Domain: "stall.example.com", Port: 443})
+	if v.nonTLS13.has(keyStall, time.Now()) {
+		t.Fatalf("aborted probe MUST NOT mark %s as nonTLS13", keyStall)
+	}
+}
+
+func TestVlessECHSpliceServerFirstNoDeadlock(t *testing.T) {
+	withMockEnhancer(t, &mockFakeIPEnhancer{fakeIP: true, prefix: netip.MustParsePrefix("198.18.0.0/15")})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var accepted atomic.Int32
+	go func() {
+		c, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		accepted.Add(1)
+		_ = c.Close()
+	}()
+
+	v, _ := newTestVlessWithECH(t, ln.Addr().String(), "server-first-secret")
+	conn, err := v.DialContext(context.Background(), &C.Metadata{
+		NetWork: C.TCP,
+		Host:    "smtp.example.com",
+		DstPort: 587,
+		DNSMode: C.DNSFakeIP,
+	})
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	defer conn.Close()
+
+	// Calling Read() before any Write() must trigger server-first fallback (~200ms) instead of deadlocking forever.
+	start := time.Now()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 32)
+	_, err = conn.Read(buf)
+	if err == nil {
+		t.Fatal("expected fallback error when mock listener closed instead of serving REALITY")
+	}
+	if time.Since(start) >= 1500*time.Millisecond {
+		t.Fatalf("Read() deadlocked past server-first timer: elapsed=%v", time.Since(start))
+	}
+	if accepted.Load() == 0 {
+		t.Fatal("expected server-first fallback to initiate REALITY dial")
 	}
 }
 
@@ -362,7 +492,6 @@ func TestVisionDisableXTLS(t *testing.T) {
 	defer c1.Close()
 	defer c2.Close()
 
-	// Create a minimal TLS 1.3 *gotls.Conn so vision.NewConn inspects it cleanly.
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
@@ -392,7 +521,6 @@ func TestVisionDisableXTLS(t *testing.T) {
 	}
 	vc.DisableXTLS()
 
-	// Calling FilterTLS with a TLS 1.3 ServerHello must NOT enable XTLS once disabled.
 	sh := makeUnitServerHelloTLS13()
 	vc.FilterTLS(sh)
 	if vc.WriterReplaceable() || vc.ReaderReplaceable() {

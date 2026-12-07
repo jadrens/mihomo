@@ -5,35 +5,17 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
-	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
+	"strings"
 	"time"
-)
 
-const (
-	echTLSRecordHandshake      = 0x16
-	echTLSHandshakeClientHello = 0x01
-
-	echExtServerName        = 0x0000
-	echExtPreSharedKey      = 0x0029
-	echExtSupportedVersions = 0x002b
-	echExtEncryptedCH       = 0xfe0d
-
-	echTLSVersion13     = 0x0304
-	echMaxTLSRecordLen  = 16384
-	echWireVersion      = 0x01
-	echTypeOuter        = 0x00
-	echKDFHKDFSHA256    = 0x0001
-	echAEADAES256GCM    = 0x0002
-	echEphKeyLen        = 32
-	echAtypIPv4         = 1
-	echAtypDomain       = 2
-	echAtypIPv6         = 3
+	"golang.org/x/crypto/hkdf"
 )
 
 const (
@@ -41,13 +23,86 @@ const (
 	ECHFirstWriteTLS13
 	ECHFirstWriteTLSNon13
 	ECHFirstWriteNonTLS
+	// ECHFirstWriteBypassTLS13 is used for TLS 1.3 ClientHellos that carry
+	// session resumption state (pre_shared_key / early_data) tied to the real
+	// origin; those must go through standard REALITY without cache poisoning.
+	ECHFirstWriteBypassTLS13
+
+	echPayloadVersion = 2
+
+	echTypeOuter     = 0x00
+	echKDFHKDFSHA256 = 0x0001
+	echAEADAES128GCM = 0x0001
+	echExtHeaderLen  = 42 // type(1) + kdf(2) + aead(2) + cfgID(1) + encLen(2) + enc(32) + payloadLen(2)
+	echMinPayloadLen = 144
+
+	ECHAtypIPv4   = 1
+	ECHAtypDomain = 2
+	ECHAtypIPv6   = 3
+
+	echExtServerName        = 0x0000
+	echExtPadding           = 0x0015
+	echExtPreSharedKey      = 0x0029
+	echExtEarlyData         = 0x002a
+	echExtSupportedVersions = 0x002b
+	echExtEncryptedCH       = 0xfe0d
 )
 
-const (
-	ECHAtypIPv4   = echAtypIPv4
-	ECHAtypDomain = echAtypDomain
-	ECHAtypIPv6   = echAtypIPv6
-)
+// RFC 8446 Section 4.1.3 HelloRetryRequest sentinel random.
+var hrrMagicRandom = [32]byte{
+	0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
+	0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+	0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
+	0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+}
+
+func isGREASE(v uint16) bool {
+	return (v&0x0f0f) == 0x0a0a && (v>>8) == (v&0xff)
+}
+
+// DeriveECHSpliceSalt precomputes the HKDF salt for a configured ECH-Splice secret.
+func DeriveECHSpliceSalt(secret string) [32]byte {
+	return sha256.Sum256([]byte("xray-reality-ech-splice-v2:" + secret))
+}
+
+func deriveECHAEAD(shared, salt, ephPub, serverPub []byte, cfgID byte) (cipher.AEAD, []byte, error) {
+	info := make([]byte, 0, 31+32+32+1)
+	info = append(info, "xray-reality-ech-splice-v2-aead"...)
+	info = append(info, ephPub...)
+	info = append(info, serverPub...)
+	info = append(info, cfgID)
+
+	r := hkdf.New(sha256.New, shared, salt, info)
+	var keyMaterial [28]byte
+	if _, err := io.ReadFull(r, keyMaterial[:]); err != nil {
+		return nil, nil, err
+	}
+	block, err := aes.NewCipher(keyMaterial[:16])
+	if err != nil {
+		return nil, nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, nil, err
+	}
+	nonce := make([]byte, 12)
+	copy(nonce, keyMaterial[16:28])
+	return aead, nonce, nil
+}
+
+func buildECHOuterAAD(rawRecord []byte, echExtDataOffset, payloadLen int) ([]byte, error) {
+	start := echExtDataOffset + echExtHeaderLen
+	end := start + payloadLen
+	if echExtDataOffset < 0 || payloadLen < 0 || end > len(rawRecord) {
+		return nil, errors.New("ECH payload bounds out of range")
+	}
+	aad := make([]byte, len(rawRecord))
+	copy(aad, rawRecord)
+	for i := start; i < end; i++ {
+		aad[i] = 0
+	}
+	return aad, nil
+}
 
 // ECHSpliceTarget identifies the destination carried inside the ECH extension.
 type ECHSpliceTarget struct {
@@ -62,487 +117,650 @@ type echTLSExtension struct {
 	data []byte
 }
 
-type parsedECHClientHello struct {
-	recordVer    [2]byte
-	legacyVer    [2]byte
-	random       [32]byte
-	sessionID    []byte
-	cipherSuites []byte
-	compression  []byte
-	extensions   []echTLSExtension
-	sni          string
-	sniExtIdx    int
-	echExtIdx    int
-	offersTLS13  bool
+// ParsedECHClientHello holds a parsed initial TLS ClientHello record so
+// InspectFirstWriteParsed and MaskECHClientHelloParsed do not parse twice.
+type ParsedECHClientHello struct {
+	recordVer       [2]byte
+	legacyVer       [2]byte
+	random          [32]byte
+	sessionID       []byte
+	cipherSuites    []byte
+	compression     []byte
+	extensions      []echTLSExtension
+	sni             string
+	sniExtIdx       int
+	echExtIdx       int
+	offersTLS13     bool
+	hasPreSharedKey bool
+	hasEarlyData    bool
 }
 
-var (
-	echFakeIP4Prefix = netip.MustParsePrefix("198.18.0.0/15")
-	echFakeIP6Prefix = netip.MustParsePrefix("fc00::/7")
-)
+type parsedECHClientHello = ParsedECHClientHello
 
-func isECHFakeIP(ip netip.Addr) bool {
-	ip = ip.Unmap()
-	if ip.Is4() {
-		return echFakeIP4Prefix.Contains(ip)
+func parseECHClientHello(record []byte) (*ParsedECHClientHello, error) {
+	if len(record) < 5 {
+		return nil, errors.New("short TLS record")
 	}
-	return echFakeIP6Prefix.Contains(ip)
-}
-
-// InspectFirstWrite classifies the initial client write buffer without blocking beyond one TLS record.
-// Returns (verdict, recordLen, error).
-func InspectFirstWrite(buf []byte) (int, int, error) {
-	if len(buf) == 0 {
-		return ECHFirstWriteNeedMore, 0, nil
-	}
-	if buf[0] != echTLSRecordHandshake {
-		return ECHFirstWriteNonTLS, 0, nil
-	}
-	if len(buf) < 2 {
-		return ECHFirstWriteNeedMore, 0, nil
-	}
-	if buf[1] != 0x03 {
-		return ECHFirstWriteNonTLS, 0, nil
-	}
-	if len(buf) < 5 {
-		return ECHFirstWriteNeedMore, 0, nil
-	}
-	recLen := int(binary.BigEndian.Uint16(buf[3:5]))
-	if recLen <= 0 || recLen > echMaxTLSRecordLen {
-		return ECHFirstWriteNonTLS, 0, nil
-	}
-	if len(buf) < 6 {
-		return ECHFirstWriteNeedMore, 0, nil
-	}
-	if buf[5] != echTLSHandshakeClientHello {
-		return ECHFirstWriteNonTLS, 0, nil
-	}
-	totalLen := 5 + recLen
-	if len(buf) < totalLen {
-		return ECHFirstWriteNeedMore, 0, nil
-	}
-	ch, err := parseECHClientHello(buf[:totalLen])
-	if err != nil {
-		return ECHFirstWriteNonTLS, 0, nil
-	}
-	if ch.offersTLS13 {
-		return ECHFirstWriteTLS13, totalLen, nil
-	}
-	return ECHFirstWriteTLSNon13, totalLen, nil
-}
-
-func parseECHClientHello(rec []byte) (*parsedECHClientHello, error) {
-	if len(rec) < 5+4+2+32+1+2+1+2 {
-		return nil, errors.New("record too short for ClientHello")
-	}
-	if rec[0] != echTLSRecordHandshake {
+	if record[0] != 0x16 {
 		return nil, errors.New("not a TLS handshake record")
 	}
-	recLen := int(binary.BigEndian.Uint16(rec[3:5]))
-	if 5+recLen != len(rec) {
-		return nil, errors.New("record length mismatch")
+	recLen := int(binary.BigEndian.Uint16(record[3:5]))
+	if len(record) != 5+recLen || recLen < 4 {
+		return nil, errors.New("truncated TLS handshake record")
 	}
-	body := rec[5:]
-	if len(body) < 4 || body[0] != echTLSHandshakeClientHello {
+	hs := record[5:]
+	if hs[0] != 0x01 {
 		return nil, errors.New("not a ClientHello handshake message")
 	}
-	hsLen := int(body[1])<<16 | int(body[2])<<8 | int(body[3])
-	if 4+hsLen != len(body) {
-		return nil, errors.New("handshake length mismatch")
+	hsLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
+	if 4+hsLen != len(hs) {
+		return nil, errors.New("ClientHello length mismatch")
 	}
-	p := body[4:]
-	off := 0
-	if len(p) < 2+32+1 {
-		return nil, errors.New("ClientHello body truncated")
+	body := hs[4:]
+	if len(body) < 34 {
+		return nil, errors.New("short ClientHello body")
 	}
-	out := &parsedECHClientHello{
-		recordVer: [2]byte{rec[1], rec[2]},
-		legacyVer: [2]byte{p[0], p[1]},
+	ch := &ParsedECHClientHello{
+		recordVer: [2]byte{record[1], record[2]},
+		legacyVer: [2]byte{body[0], body[1]},
 		sniExtIdx: -1,
 		echExtIdx: -1,
 	}
-	off += 2
-	copy(out.random[:], p[off:off+32])
-	off += 32
+	copy(ch.random[:], body[2:34])
+	pos := 34
 
-	sidLen := int(p[off])
-	off++
-	if off+sidLen+2 > len(p) {
-		return nil, errors.New("ClientHello session_id truncated")
+	if pos >= len(body) {
+		return nil, errors.New("missing session ID length")
 	}
-	out.sessionID = append([]byte(nil), p[off:off+sidLen]...)
-	off += sidLen
+	sidLen := int(body[pos])
+	pos++
+	if pos+sidLen > len(body) {
+		return nil, errors.New("truncated session ID")
+	}
+	ch.sessionID = append([]byte(nil), body[pos:pos+sidLen]...)
+	pos += sidLen
 
-	csLen := int(binary.BigEndian.Uint16(p[off : off+2]))
-	off += 2
-	if csLen == 0 || csLen%2 != 0 || off+csLen+1 > len(p) {
-		return nil, errors.New("ClientHello cipher_suites invalid")
+	if pos+2 > len(body) {
+		return nil, errors.New("missing cipher suites length")
 	}
-	out.cipherSuites = append([]byte(nil), p[off:off+csLen]...)
-	off += csLen
+	csLen := int(binary.BigEndian.Uint16(body[pos : pos+2]))
+	pos += 2
+	if csLen < 2 || csLen%2 != 0 || pos+csLen > len(body) {
+		return nil, errors.New("invalid cipher suites")
+	}
+	ch.cipherSuites = append([]byte(nil), body[pos:pos+csLen]...)
+	pos += csLen
 
-	compLen := int(p[off])
-	off++
-	if compLen == 0 || off+compLen+2 > len(p) {
-		return nil, errors.New("ClientHello compression truncated")
+	if pos >= len(body) {
+		return nil, errors.New("missing compression methods length")
 	}
-	out.compression = append([]byte(nil), p[off:off+compLen]...)
-	off += compLen
+	compLen := int(body[pos])
+	pos++
+	if compLen < 1 || pos+compLen > len(body) {
+		return nil, errors.New("invalid compression methods")
+	}
+	ch.compression = append([]byte(nil), body[pos:pos+compLen]...)
+	pos += compLen
 
-	extsLen := int(binary.BigEndian.Uint16(p[off : off+2]))
-	off += 2
-	if off+extsLen != len(p) {
-		return nil, errors.New("ClientHello extensions length mismatch")
+	if pos == len(body) {
+		return ch, nil
 	}
-	extBytes := p[off:]
-	for len(extBytes) > 0 {
-		if len(extBytes) < 4 {
-			return nil, errors.New("ClientHello extension header truncated")
+	if pos+2 > len(body) {
+		return nil, errors.New("missing extensions length")
+	}
+	extTotalLen := int(binary.BigEndian.Uint16(body[pos : pos+2]))
+	pos += 2
+	if pos+extTotalLen != len(body) {
+		return nil, errors.New("extensions length mismatch")
+	}
+
+	end := pos + extTotalLen
+	for pos < end {
+		if pos+4 > end {
+			return nil, errors.New("truncated extension header")
 		}
-		typ := binary.BigEndian.Uint16(extBytes[0:2])
-		dLen := int(binary.BigEndian.Uint16(extBytes[2:4]))
-		if 4+dLen > len(extBytes) {
-			return nil, errors.New("ClientHello extension data truncated")
+		typ := binary.BigEndian.Uint16(body[pos : pos+2])
+		extLen := int(binary.BigEndian.Uint16(body[pos+2 : pos+4]))
+		pos += 4
+		if pos+extLen > end {
+			return nil, errors.New("truncated extension data")
 		}
-		data := append([]byte(nil), extBytes[4:4+dLen]...)
-		idx := len(out.extensions)
-		out.extensions = append(out.extensions, echTLSExtension{typ: typ, data: data})
+		data := append([]byte(nil), body[pos:pos+extLen]...)
+		pos += extLen
+
+		idx := len(ch.extensions)
+		ch.extensions = append(ch.extensions, echTLSExtension{typ: typ, data: data})
 
 		switch typ {
 		case echExtServerName:
-			if out.sniExtIdx >= 0 {
+			if ch.sniExtIdx != -1 {
 				return nil, errors.New("duplicate SNI extension")
 			}
+			ch.sniExtIdx = idx
 			sni, err := parseECHSNIExtension(data)
 			if err != nil {
 				return nil, err
 			}
-			out.sni = sni
-			out.sniExtIdx = idx
+			ch.sni = sni
 		case echExtEncryptedCH:
-			if out.echExtIdx >= 0 {
-				return nil, errors.New("duplicate ECH extension")
+			if ch.echExtIdx == -1 {
+				ch.echExtIdx = idx
 			}
-			out.echExtIdx = idx
 		case echExtSupportedVersions:
-			if len(data) >= 3 && int(data[0])+1 == len(data) && (len(data)-1)%2 == 0 {
-				for i := 1; i+1 < len(data); i += 2 {
-					if binary.BigEndian.Uint16(data[i:i+2]) == echTLSVersion13 {
-						out.offersTLS13 = true
-						break
-					}
-				}
+			if parseECHSupportedVersionsTLS13(data) {
+				ch.offersTLS13 = true
 			}
+		case echExtPreSharedKey:
+			ch.hasPreSharedKey = true
+		case echExtEarlyData:
+			ch.hasEarlyData = true
 		}
-		extBytes = extBytes[4+dLen:]
 	}
-	return out, nil
+	return ch, nil
+}
+
+func (ch *ParsedECHClientHello) clone() *ParsedECHClientHello {
+	cp := *ch
+	cp.sessionID = append([]byte(nil), ch.sessionID...)
+	cp.cipherSuites = append([]byte(nil), ch.cipherSuites...)
+	cp.compression = append([]byte(nil), ch.compression...)
+	cp.extensions = make([]echTLSExtension, len(ch.extensions))
+	for i, ext := range ch.extensions {
+		cp.extensions[i] = echTLSExtension{
+			typ:  ext.typ,
+			data: append([]byte(nil), ext.data...),
+		}
+	}
+	return &cp
+}
+
+func (ch *ParsedECHClientHello) serializeWithECHOffset() ([]byte, int, error) {
+	extLen := 0
+	for _, ext := range ch.extensions {
+		extLen += 4 + len(ext.data)
+	}
+	bodyLen := 2 + 32 + 1 + len(ch.sessionID) + 2 + len(ch.cipherSuites) + 1 + len(ch.compression) + 2 + extLen
+	if bodyLen > 16384 {
+		return nil, -1, errors.New("ClientHello too large for single TLS record")
+	}
+	recLen := 4 + bodyLen
+	out := make([]byte, 5+recLen)
+	out[0] = 0x16
+	out[1] = ch.recordVer[0]
+	out[2] = ch.recordVer[1]
+	binary.BigEndian.PutUint16(out[3:5], uint16(recLen))
+
+	out[5] = 0x01
+	out[6] = byte(bodyLen >> 16)
+	out[7] = byte(bodyLen >> 8)
+	out[8] = byte(bodyLen)
+
+	pos := 9
+	out[pos] = ch.legacyVer[0]
+	out[pos+1] = ch.legacyVer[1]
+	pos += 2
+	copy(out[pos:pos+32], ch.random[:])
+	pos += 32
+	out[pos] = byte(len(ch.sessionID))
+	pos++
+	copy(out[pos:], ch.sessionID)
+	pos += len(ch.sessionID)
+
+	binary.BigEndian.PutUint16(out[pos:pos+2], uint16(len(ch.cipherSuites)))
+	pos += 2
+	copy(out[pos:], ch.cipherSuites)
+	pos += len(ch.cipherSuites)
+
+	out[pos] = byte(len(ch.compression))
+	pos++
+	copy(out[pos:], ch.compression)
+	pos += len(ch.compression)
+
+	binary.BigEndian.PutUint16(out[pos:pos+2], uint16(extLen))
+	pos += 2
+	echDataOffset := -1
+	for _, ext := range ch.extensions {
+		binary.BigEndian.PutUint16(out[pos:pos+2], ext.typ)
+		binary.BigEndian.PutUint16(out[pos+2:pos+4], uint16(len(ext.data)))
+		pos += 4
+		if ext.typ == echExtEncryptedCH && echDataOffset < 0 {
+			echDataOffset = pos
+		}
+		copy(out[pos:], ext.data)
+		pos += len(ext.data)
+	}
+	return out, echDataOffset, nil
+}
+
+func (ch *ParsedECHClientHello) serialize() ([]byte, error) {
+	out, _, err := ch.serializeWithECHOffset()
+	return out, err
 }
 
 func parseECHSNIExtension(data []byte) (string, error) {
-	if len(data) < 5 {
-		return "", errors.New("SNI extension too short")
+	if len(data) < 2 {
+		return "", errors.New("short SNI extension")
 	}
 	listLen := int(binary.BigEndian.Uint16(data[0:2]))
-	if listLen+2 != len(data) || data[2] != 0x00 {
-		return "", errors.New("unsupported SNI extension")
+	if 2+listLen != len(data) {
+		return "", errors.New("SNI list length mismatch")
 	}
-	nameLen := int(binary.BigEndian.Uint16(data[3:5]))
-	if 5+nameLen != len(data) {
-		return "", errors.New("SNI host_name length mismatch")
+	pos := 2
+	var host string
+	for pos < len(data) {
+		if pos+3 > len(data) {
+			return "", errors.New("truncated SNI entry")
+		}
+		nameType := data[pos]
+		nameLen := int(binary.BigEndian.Uint16(data[pos+1 : pos+3]))
+		pos += 3
+		if pos+nameLen > len(data) {
+			return "", errors.New("truncated SNI hostname")
+		}
+		if nameType == 0 {
+			host = string(data[pos : pos+nameLen])
+		}
+		pos += nameLen
 	}
-	return string(data[5:]), nil
+	return host, nil
 }
 
 func encodeECHSNIExtension(host string) []byte {
-	b := make([]byte, 5+len(host))
-	binary.BigEndian.PutUint16(b[0:2], uint16(3+len(host)))
-	b[2] = 0x00
-	binary.BigEndian.PutUint16(b[3:5], uint16(len(host)))
-	copy(b[5:], host)
-	return b
+	nameLen := len(host)
+	listLen := 3 + nameLen
+	out := make([]byte, 2+listLen)
+	binary.BigEndian.PutUint16(out[0:2], uint16(listLen))
+	out[2] = 0
+	binary.BigEndian.PutUint16(out[3:5], uint16(nameLen))
+	copy(out[5:], host)
+	return out
 }
 
-func (ch *parsedECHClientHello) serialize() ([]byte, error) {
-	var exts bytes.Buffer
-	for _, ext := range ch.extensions {
-		if len(ext.data) > 65535 {
-			return nil, errors.New("extension too large")
+func parseECHSupportedVersionsTLS13(data []byte) bool {
+	if len(data) < 3 {
+		return false
+	}
+	vecLen := int(data[0])
+	if 1+vecLen != len(data) || vecLen%2 != 0 {
+		return false
+	}
+	for i := 1; i+1 < len(data); i += 2 {
+		if data[i] == 0x03 && data[i+1] == 0x04 {
+			return true
 		}
-		var hdr [4]byte
-		binary.BigEndian.PutUint16(hdr[0:2], ext.typ)
-		binary.BigEndian.PutUint16(hdr[2:4], uint16(len(ext.data)))
-		exts.Write(hdr[:])
-		exts.Write(ext.data)
 	}
-	if exts.Len() > 65535 {
-		return nil, errors.New("extensions overflow")
+	return false
+}
+
+// InspectFirstWrite classifies the first client write into non-TLS, incomplete ClientHello,
+// TLS 1.3 ClientHello (optionally bypassing ECH-Splice when PSK/early_data is present), or TLS <= 1.2.
+func InspectFirstWrite(data []byte) (verdict int, recLen int, err error) {
+	verdict, recLen, _, err = InspectFirstWriteParsed(data)
+	return verdict, recLen, err
+}
+
+// InspectFirstWriteParsed behaves like InspectFirstWrite and returns the parsed ClientHello
+// when verdict == ECHFirstWriteTLS13 so callers can mask without parsing twice.
+func InspectFirstWriteParsed(data []byte) (verdict int, recLen int, parsed *ParsedECHClientHello, err error) {
+	if len(data) == 0 {
+		return ECHFirstWriteNeedMore, 0, nil, nil
 	}
-
-	var hsBody bytes.Buffer
-	hsBody.Write(ch.legacyVer[:])
-	hsBody.Write(ch.random[:])
-	hsBody.WriteByte(byte(len(ch.sessionID)))
-	hsBody.Write(ch.sessionID)
-	var u16 [2]byte
-	binary.BigEndian.PutUint16(u16[:], uint16(len(ch.cipherSuites)))
-	hsBody.Write(u16[:])
-	hsBody.Write(ch.cipherSuites)
-	hsBody.WriteByte(byte(len(ch.compression)))
-	hsBody.Write(ch.compression)
-	binary.BigEndian.PutUint16(u16[:], uint16(exts.Len()))
-	hsBody.Write(u16[:])
-	hsBody.Write(exts.Bytes())
-
-	hsLen := hsBody.Len()
-	recLen := 4 + hsLen
-	if recLen > echMaxTLSRecordLen {
-		return nil, fmt.Errorf("ClientHello too large (%d > %d)", recLen, echMaxTLSRecordLen)
+	if data[0] != 0x16 {
+		return ECHFirstWriteNonTLS, 0, nil, nil
 	}
-	out := make([]byte, 5+recLen)
-	out[0] = echTLSRecordHandshake
-	out[1], out[2] = ch.recordVer[0], ch.recordVer[1]
-	binary.BigEndian.PutUint16(out[3:5], uint16(recLen))
-	out[5] = echTLSHandshakeClientHello
-	out[6] = byte(hsLen >> 16)
-	out[7] = byte(hsLen >> 8)
-	out[8] = byte(hsLen)
-	copy(out[9:], hsBody.Bytes())
-	return out, nil
-}
-
-func echConfigIDFromSecret(secret string) byte {
-	h := sha256.New()
-	h.Write([]byte("reality-ech-config-id"))
-	h.Write([]byte(secret))
-	sum := h.Sum(nil)
-	return sum[0]
-}
-
-func deriveECHKeyNonce(shared, ephPub, serverPub, echHeader []byte, secret string) ([32]byte, [12]byte) {
-	sh := sha256.New()
-	sh.Write([]byte("reality-ech-splice-v1"))
-	sh.Write([]byte(secret))
-	salt := sh.Sum(nil)
-
-	prkMac := hmac.New(sha256.New, salt)
-	prkMac.Write(shared)
-	prk := prkMac.Sum(nil)
-
-	var info bytes.Buffer
-	info.WriteString("reality-ech-splice-v1")
-	info.Write(ephPub)
-	info.Write(serverPub)
-	info.Write(echHeader)
-
-	t1Mac := hmac.New(sha256.New, prk)
-	t1Mac.Write(info.Bytes())
-	t1Mac.Write([]byte{0x01})
-	t1 := t1Mac.Sum(nil)
-
-	t2Mac := hmac.New(sha256.New, prk)
-	t2Mac.Write(t1)
-	t2Mac.Write(info.Bytes())
-	t2Mac.Write([]byte{0x02})
-	t2 := t2Mac.Sum(nil)
-
-	var key [32]byte
-	var nonce [12]byte
-	copy(key[:], t1)
-	copy(nonce[:], t2[:12])
-	return key, nonce
-}
-
-func buildECHAAD(coverSNI string, echHeader []byte) []byte {
-	aad := make([]byte, len(coverSNI)+1+len(echHeader))
-	copy(aad, coverSNI)
-	aad[len(coverSNI)] = 0x00
-	copy(aad[len(coverSNI)+1:], echHeader)
-	return aad
-}
-
-func sealECHAES256GCM(key [32]byte, nonce [12]byte, aad, pt []byte) ([]byte, error) {
-	block, err := aes.NewCipher(key[:])
+	if len(data) < 5 {
+		return ECHFirstWriteNeedMore, 0, nil, nil
+	}
+	// Accept TLS 1.0..1.3 record versions (0x0301..0x0304).
+	if data[1] != 0x03 || data[2] < 0x01 || data[2] > 0x04 {
+		return ECHFirstWriteNonTLS, 0, nil, nil
+	}
+	n := int(binary.BigEndian.Uint16(data[3:5]))
+	if n < 4 || n > 16384 {
+		return ECHFirstWriteNonTLS, 0, nil, nil
+	}
+	total := 5 + n
+	if len(data) >= 6 && data[5] != 0x01 {
+		return ECHFirstWriteNonTLS, 0, nil, nil
+	}
+	if len(data) < total {
+		return ECHFirstWriteNeedMore, total, nil, nil
+	}
+	ch, err := parseECHClientHello(data[:total])
 	if err != nil {
-		return nil, err
+		return ECHFirstWriteNonTLS, total, nil, err
 	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
+	if !ch.offersTLS13 {
+		return ECHFirstWriteTLSNon13, total, nil, nil
 	}
-	return gcm.Seal(nil, nonce[:], pt, aad), nil
+	if ch.hasPreSharedKey || ch.hasEarlyData {
+		return ECHFirstWriteBypassTLS13, total, nil, nil
+	}
+	return ECHFirstWriteTLS13, total, ch, nil
+}
+
+var (
+	echPrefixFakeIPv4 = netip.MustParsePrefix("198.18.0.0/15")
+	echPrefixFakeIPv6 = netip.MustParsePrefix("fc00::/7")
+)
+
+func isForbiddenECHIP(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.IsUnspecified() || addr.IsMulticast() {
+		return true
+	}
+	return echPrefixFakeIPv4.Contains(addr) || echPrefixFakeIPv6.Contains(addr)
 }
 
 func validateECHTarget(target ECHSpliceTarget) error {
 	if target.Port == 0 {
-		return errors.New("invalid target port 0")
+		return errors.New("invalid ECH-Splice port 0")
 	}
 	switch target.AddrType {
-	case echAtypIPv4:
-		if !target.IP.Is4() {
-			return errors.New("invalid IPv4 target")
+	case ECHAtypIPv4:
+		if !target.IP.Is4() || isForbiddenECHIP(target.IP) {
+			return fmt.Errorf("disallowed ECH-Splice IP %v", target.IP)
 		}
-		if isECHFakeIP(target.IP) {
-			return errors.New("refusing unresolved FakeIPv4 target")
+	case ECHAtypIPv6:
+		if !target.IP.Is6() || isForbiddenECHIP(target.IP) {
+			return fmt.Errorf("disallowed ECH-Splice IP %v", target.IP)
 		}
-	case echAtypIPv6:
-		if !target.IP.Is6() {
-			return errors.New("invalid IPv6 target")
+	case ECHAtypDomain:
+		if len(target.Domain) == 0 || len(target.Domain) > 255 {
+			return errors.New("invalid ECH-Splice domain length")
 		}
-		if isECHFakeIP(target.IP) {
-			return errors.New("refusing unresolved FakeIPv6 target")
+		if strings.ContainsAny(target.Domain, "\r\n\t /\\") {
+			return errors.New("invalid characters in ECH-Splice domain")
 		}
-	case echAtypDomain:
-		d := target.Domain
-		if len(d) == 0 || len(d) > 255 {
-			return errors.New("invalid domain length")
-		}
-		if ip, err := netip.ParseAddr(d); err == nil && isECHFakeIP(ip) {
-			return errors.New("refusing FakeIP string in domain target")
-		}
-		for i := 0; i < len(d); i++ {
-			c := d[i]
-			if c <= 0x20 || c >= 0x7f {
-				return errors.New("invalid character in target domain")
-			}
+		if addr, err := netip.ParseAddr(target.Domain); err == nil && isForbiddenECHIP(addr) {
+			return fmt.Errorf("disallowed ECH-Splice target IP string %q", target.Domain)
 		}
 	default:
-		return fmt.Errorf("unknown atyp %d", target.AddrType)
+		return fmt.Errorf("invalid ECH-Splice address type %d", target.AddrType)
 	}
 	return nil
 }
 
-// MaskECHClientHello rewrites a TLS 1.3 ClientHello with coverSNI and encrypted
-// routing/restore metadata inside the ECH (0xfe0d) extension.
-func MaskECHClientHello(orig []byte, serverPub *ecdh.PublicKey, secret, coverSNI string, target ECHSpliceTarget, now time.Time) ([]byte, error) {
-	if secret == "" || serverPub == nil || coverSNI == "" || len(coverSNI) > 255 {
-		return nil, errors.New("invalid ECH-Splice mask parameters")
+func findSyntheticSNIInsertIdx(exts []echTLSExtension) int {
+	for i, ext := range exts {
+		if !isGREASE(ext.typ) {
+			return i
+		}
 	}
-	if err := validateECHTarget(target); err != nil {
-		return nil, err
+	return len(exts)
+}
+
+func findECHInsertIdx(exts []echTLSExtension, sniIdx int) int {
+	insertIdx := len(exts)
+	for insertIdx > 0 {
+		typ := exts[insertIdx-1].typ
+		if typ == echExtPadding || typ == echExtPreSharedKey || isGREASE(typ) {
+			insertIdx--
+			continue
+		}
+		break
+	}
+	if sniIdx >= 0 && insertIdx <= sniIdx {
+		insertIdx = sniIdx + 1
+	}
+	return insertIdx
+}
+
+func computeRFC9849CTLen(rawPTLen int) int {
+	targetCT := rawPTLen + 16
+	if targetCT < echMinPayloadLen {
+		targetCT = echMinPayloadLen
+	}
+	if rem := (targetCT - 16) % 32; rem != 0 {
+		targetCT += 32 - rem
+	}
+	return targetCT
+}
+
+// MaskECHClientHello rewrites a TLS 1.3 ClientHello with a Wire v2 RFC-9849 ECH-Splice payload
+// and an outer cover SNI, binding the full outer ClientHello (with zeroed ECH payload) as AAD.
+func MaskECHClientHello(orig []byte, serverPub *ecdh.PublicKey, secret, coverSNI string, target ECHSpliceTarget, now time.Time) ([]byte, error) {
+	if secret == "" {
+		return nil, errors.New("invalid ECH-Splice mask parameters")
 	}
 	ch, err := parseECHClientHello(orig)
 	if err != nil {
 		return nil, err
 	}
-	if !ch.offersTLS13 {
+	salt := DeriveECHSpliceSalt(secret)
+	return MaskECHClientHelloParsed(ch, serverPub, salt[:], coverSNI, target, now)
+}
+
+// MaskECHClientHelloParsed serializes a masked outer ClientHello from an already-parsed ClientHello
+// using a precomputed secret salt.
+func MaskECHClientHelloParsed(chIn *ParsedECHClientHello, serverPub *ecdh.PublicKey, salt []byte, coverSNI string, target ECHSpliceTarget, now time.Time) ([]byte, error) {
+	if chIn == nil || serverPub == nil || len(salt) == 0 || coverSNI == "" {
+		return nil, errors.New("invalid ECH-Splice mask parameters")
+	}
+	if err := validateECHTarget(target); err != nil {
+		return nil, err
+	}
+	if !chIn.offersTLS13 {
 		return nil, errors.New("ClientHello does not offer TLS 1.3")
 	}
-	if len(ch.sni) > 255 {
-		return nil, errors.New("original SNI too long")
-	}
+	ch := chIn.clone()
 
+	var origSNI []byte
 	origSNIIdx := int16(ch.sniExtIdx)
-	origSNI := ch.sni
-	if origSNIIdx < 0 {
-		origSNIIdx = -1
-		origSNI = ""
+	if ch.sniExtIdx >= 0 {
+		origSNI = ch.extensions[ch.sniExtIdx].data
+		if len(origSNI) == 0 {
+			return nil, errors.New("original SNI extension is empty")
+		}
 	}
 
 	hadOrigECH := byte(0)
-	var origECHData []byte
+	var origECH []byte
 	if ch.echExtIdx >= 0 {
 		hadOrigECH = 1
-		origECHData = ch.extensions[ch.echExtIdx].data
-		if len(origECHData) > 65535 {
-			return nil, errors.New("original ECH extension too large")
-		}
+		origECH = ch.extensions[ch.echExtIdx].data
 	}
 
-	var pt bytes.Buffer
-	pt.WriteByte(echWireVersion)
-	var u64 [8]byte
-	binary.BigEndian.PutUint64(u64[:], uint64(now.Unix()))
-	pt.Write(u64[:])
+	pt := make([]byte, 0, 128)
+	pt = append(pt, echPayloadVersion)
+	var tsBuf [8]byte
+	binary.BigEndian.PutUint64(tsBuf[:], uint64(now.UnixMilli()))
+	pt = append(pt, tsBuf[:]...)
+	pt = append(pt, target.AddrType)
+	switch target.AddrType {
+	case ECHAtypIPv4:
+		ip4 := target.IP.As4()
+		pt = append(pt, ip4[:]...)
+	case ECHAtypIPv6:
+		ip6 := target.IP.As16()
+		pt = append(pt, ip6[:]...)
+	case ECHAtypDomain:
+		pt = append(pt, byte(len(target.Domain)))
+		pt = append(pt, target.Domain...)
+	}
 	var u16 [2]byte
 	binary.BigEndian.PutUint16(u16[:], target.Port)
-	pt.Write(u16[:])
-	pt.WriteByte(target.AddrType)
-	switch target.AddrType {
-	case echAtypIPv4:
-		a4 := target.IP.As4()
-		pt.Write(a4[:])
-	case echAtypIPv6:
-		a16 := target.IP.As16()
-		pt.Write(a16[:])
-	case echAtypDomain:
-		pt.WriteByte(byte(len(target.Domain)))
-		pt.WriteString(target.Domain)
-	}
+	pt = append(pt, u16[:]...)
 	binary.BigEndian.PutUint16(u16[:], uint16(origSNIIdx))
-	pt.Write(u16[:])
-	pt.WriteByte(byte(len(origSNI)))
-	pt.WriteString(origSNI)
-	pt.WriteByte(hadOrigECH)
-	binary.BigEndian.PutUint16(u16[:], uint16(len(origECHData)))
-	pt.Write(u16[:])
-	pt.Write(origECHData)
+	pt = append(pt, u16[:]...)
+	binary.BigEndian.PutUint16(u16[:], uint16(len(origSNI)))
+	pt = append(pt, u16[:]...)
+	pt = append(pt, origSNI...)
+	pt = append(pt, hadOrigECH)
+	binary.BigEndian.PutUint16(u16[:], uint16(len(origECH)))
+	pt = append(pt, u16[:]...)
+	pt = append(pt, origECH...)
 
-	var padLenBuf [1]byte
-	if _, err := rand.Read(padLenBuf[:]); err != nil {
-		return nil, err
-	}
-	padLen := int(padLenBuf[0] & 0x1f)
-	pt.WriteByte(byte(padLen))
+	targetCTLen := computeRFC9849CTLen(len(pt) + 2)
+	padLen := (targetCTLen - 16) - (len(pt) + 2)
 	if padLen > 0 {
-		pad := make([]byte, padLen)
-		if _, err := rand.Read(pad); err != nil {
-			return nil, err
-		}
-		pt.Write(pad)
+		pt = append(pt, make([]byte, padLen)...)
 	}
+	binary.BigEndian.PutUint16(u16[:], uint16(padLen))
+	pt = append(pt, u16[:]...)
 
 	ephPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
 	}
-	shared, err := ecdh.X25519().NewPublicKey(serverPub.Bytes())
-	if err != nil {
-		return nil, err
-	}
-	sharedSecret, err := ephPriv.ECDH(shared)
-	if err != nil {
-		return nil, err
-	}
-
-	var echHeader [8]byte
-	echHeader[0] = echTypeOuter
-	binary.BigEndian.PutUint16(echHeader[1:3], echKDFHKDFSHA256)
-	binary.BigEndian.PutUint16(echHeader[3:5], echAEADAES256GCM)
-	echHeader[5] = echConfigIDFromSecret(secret)
-	binary.BigEndian.PutUint16(echHeader[6:8], echEphKeyLen)
-
-	key, nonce := deriveECHKeyNonce(sharedSecret, ephPriv.PublicKey().Bytes(), serverPub.Bytes(), echHeader[:], secret)
-	aad := buildECHAAD(coverSNI, echHeader[:])
-	payload, err := sealECHAES256GCM(key, nonce, aad, pt.Bytes())
+	ephPubBytes := ephPriv.PublicKey().Bytes()
+	shared, err := ephPriv.ECDH(serverPub)
 	if err != nil {
 		return nil, err
 	}
 
-	echExt := make([]byte, 8+echEphKeyLen+2+len(payload))
-	copy(echExt[0:8], echHeader[:])
-	copy(echExt[8:8+echEphKeyLen], ephPriv.PublicKey().Bytes())
-	binary.BigEndian.PutUint16(echExt[8+echEphKeyLen:8+echEphKeyLen+2], uint16(len(payload)))
-	copy(echExt[8+echEphKeyLen+2:], payload)
+	var cfgIDBuf [1]byte
+	if _, err := rand.Read(cfgIDBuf[:]); err != nil {
+		return nil, err
+	}
+	cfgID := cfgIDBuf[0]
 
+	aead, nonce, err := deriveECHAEAD(shared, salt, ephPubBytes, serverPub.Bytes(), cfgID)
+	if err != nil {
+		return nil, err
+	}
+
+	outerSNIData := encodeECHSNIExtension(coverSNI)
+	effectiveSNIIdx := ch.sniExtIdx
 	if ch.sniExtIdx >= 0 {
-		ch.extensions[ch.sniExtIdx].data = encodeECHSNIExtension(coverSNI)
+		ch.extensions[ch.sniExtIdx].data = outerSNIData
 	} else {
-		sniExt := echTLSExtension{typ: echExtServerName, data: encodeECHSNIExtension(coverSNI)}
-		ch.extensions = append([]echTLSExtension{sniExt}, ch.extensions...)
-		if ch.echExtIdx >= 0 {
+		insertAt := findSyntheticSNIInsertIdx(ch.extensions)
+		updated := make([]echTLSExtension, 0, len(ch.extensions)+1)
+		updated = append(updated, ch.extensions[:insertAt]...)
+		updated = append(updated, echTLSExtension{typ: echExtServerName, data: outerSNIData})
+		updated = append(updated, ch.extensions[insertAt:]...)
+		ch.extensions = updated
+		effectiveSNIIdx = insertAt
+		if ch.echExtIdx >= insertAt {
 			ch.echExtIdx++
 		}
 	}
 
+	echExt := make([]byte, echExtHeaderLen+targetCTLen)
+	echExt[0] = echTypeOuter
+	binary.BigEndian.PutUint16(echExt[1:3], echKDFHKDFSHA256)
+	binary.BigEndian.PutUint16(echExt[3:5], echAEADAES128GCM)
+	echExt[5] = cfgID
+	binary.BigEndian.PutUint16(echExt[6:8], uint16(len(ephPubBytes)))
+	copy(echExt[8:40], ephPubBytes)
+	binary.BigEndian.PutUint16(echExt[40:42], uint16(targetCTLen))
+
 	if ch.echExtIdx >= 0 {
 		ch.extensions[ch.echExtIdx].data = echExt
-	} else if n := len(ch.extensions); n > 0 && ch.extensions[n-1].typ == echExtPreSharedKey {
-		last := ch.extensions[n-1]
-		ch.extensions = append(ch.extensions[:n-1], echTLSExtension{typ: echExtEncryptedCH, data: echExt}, last)
 	} else {
-		ch.extensions = append(ch.extensions, echTLSExtension{typ: echExtEncryptedCH, data: echExt})
+		echInsertAt := findECHInsertIdx(ch.extensions, effectiveSNIIdx)
+		updated := make([]echTLSExtension, 0, len(ch.extensions)+1)
+		updated = append(updated, ch.extensions[:echInsertAt]...)
+		updated = append(updated, echTLSExtension{typ: echExtEncryptedCH, data: echExt})
+		updated = append(updated, ch.extensions[echInsertAt:]...)
+		ch.extensions = updated
 	}
 
-	return ch.serialize()
+	outer, echDataOffset, err := ch.serializeWithECHOffset()
+	if err != nil {
+		return nil, err
+	}
+	aad, err := buildECHOuterAAD(outer, echDataOffset, targetCTLen)
+	if err != nil {
+		return nil, err
+	}
+	ct := aead.Seal(nil, nonce, pt, aad)
+	if len(ct) != targetCTLen {
+		return nil, errors.New("unexpected sealed ciphertext length")
+	}
+	copy(outer[echDataOffset+echExtHeaderLen:echDataOffset+echExtHeaderLen+targetCTLen], ct)
+	return outer, nil
+}
+
+type ServerHelloKind uint8
+
+const (
+	SHIncomplete ServerHelloKind = iota
+	SHTLS13
+	SHHRR
+	SHNonTLS13
+)
+
+// ClassifyServerHello distinguishes TLS 1.3 ServerHello, RFC 8446 HelloRetryRequest,
+// non-TLS1.3/Alert responses, and incomplete records.
+func ClassifyServerHello(data []byte) ServerHelloKind {
+	if len(data) == 0 {
+		return SHIncomplete
+	}
+	if data[0] != 0x16 {
+		return SHNonTLS13
+	}
+	if len(data) < 5 {
+		return SHIncomplete
+	}
+	if data[1] != 0x03 || data[2] < 0x01 || data[2] > 0x04 {
+		return SHNonTLS13
+	}
+	recLen := int(binary.BigEndian.Uint16(data[3:5]))
+	if recLen < 4 || recLen > 16384 {
+		return SHNonTLS13
+	}
+	if len(data) < 5+recLen {
+		return SHIncomplete
+	}
+	hs := data[5 : 5+recLen]
+	if hs[0] != 0x02 {
+		return SHNonTLS13
+	}
+	hsLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
+	if hsLen < 38 || 4+hsLen > len(hs) {
+		return SHNonTLS13
+	}
+	sh := hs[4 : 4+hsLen]
+	if sh[0] != 0x03 || sh[1] != 0x03 {
+		return SHNonTLS13
+	}
+	if bytes.Equal(sh[2:34], hrrMagicRandom[:]) {
+		return SHHRR
+	}
+	pos := 34
+	if pos >= len(sh) {
+		return SHNonTLS13
+	}
+	sidLen := int(sh[pos])
+	pos++
+	if pos+sidLen+3 > len(sh) {
+		return SHNonTLS13
+	}
+	pos += sidLen + 2 + 1
+	if pos == len(sh) {
+		return SHNonTLS13
+	}
+	if pos+2 > len(sh) {
+		return SHNonTLS13
+	}
+	extLen := int(binary.BigEndian.Uint16(sh[pos : pos+2]))
+	pos += 2
+	if pos+extLen != len(sh) {
+		return SHNonTLS13
+	}
+	end := pos + extLen
+	for pos+4 <= end {
+		typ := binary.BigEndian.Uint16(sh[pos : pos+2])
+		l := int(binary.BigEndian.Uint16(sh[pos+2 : pos+4]))
+		pos += 4
+		if pos+l > end {
+			return SHNonTLS13
+		}
+		if typ == echExtSupportedVersions && l == 2 && sh[pos] == 0x03 && sh[pos+1] == 0x04 {
+			return SHTLS13
+		}
+		pos += l
+	}
+	return SHNonTLS13
+}
+
+// IsTLS13ServerHello reports whether data holds a genuine TLS 1.3 ServerHello (not HRR).
+func IsTLS13ServerHello(data []byte) bool {
+	return ClassifyServerHello(data) == SHTLS13
+}
+
+// IsTLS13HelloRetryRequest reports whether data holds an RFC 8446 HelloRetryRequest.
+func IsTLS13HelloRetryRequest(data []byte) bool {
+	return ClassifyServerHello(data) == SHHRR
 }

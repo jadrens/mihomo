@@ -2,8 +2,6 @@ package tls
 
 import (
 	"bytes"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/binary"
@@ -13,7 +11,7 @@ import (
 )
 
 func buildTestECHClientHello(sni string, offersTLS13 bool, extraExts ...echTLSExtension) []byte {
-	ch := &parsedECHClientHello{
+	ch := &ParsedECHClientHello{
 		recordVer:    [2]byte{0x03, 0x01},
 		legacyVer:    [2]byte{0x03, 0x03},
 		cipherSuites: []byte{0x13, 0x01, 0x13, 0x02, 0xc0, 0x2f},
@@ -57,13 +55,28 @@ func TestInspectFirstWriteAndMaskECH(t *testing.T) {
 
 	ch13 := buildTestECHClientHello("www.google.com", true,
 		echTLSExtension{typ: echExtEncryptedCH, data: []byte{1, 2, 3, 4}},
-		echTLSExtension{typ: echExtPreSharedKey, data: []byte{0, 2, 9, 9}},
+		echTLSExtension{typ: echExtPadding, data: make([]byte, 16)},
 	)
 	if verdict, recLen, err := InspectFirstWrite(ch13[:4]); err != nil || verdict != ECHFirstWriteNeedMore || recLen != 0 {
 		t.Fatalf("partial header verdict=%d recLen=%d err=%v", verdict, recLen, err)
 	}
-	if verdict, recLen, err := InspectFirstWrite(ch13); err != nil || verdict != ECHFirstWriteTLS13 || recLen != len(ch13) {
-		t.Fatalf("TLS 1.3 verdict=%d recLen=%d err=%v", verdict, recLen, err)
+	verdict, recLen, parsedCH, err := InspectFirstWriteParsed(ch13)
+	if err != nil || verdict != ECHFirstWriteTLS13 || recLen != len(ch13) || parsedCH == nil {
+		t.Fatalf("TLS 1.3 verdict=%d recLen=%d parsed=%v err=%v", verdict, recLen, parsedCH != nil, err)
+	}
+
+	// Resumption PSK / early_data must bypass ECH-Splice so session tickets do not leak.
+	chPSK := buildTestECHClientHello("www.google.com", true,
+		echTLSExtension{typ: echExtPreSharedKey, data: []byte{0, 2, 9, 9}},
+	)
+	if vPSK, _, pPSK, err := InspectFirstWriteParsed(chPSK); err != nil || vPSK != ECHFirstWriteBypassTLS13 || pPSK != nil {
+		t.Fatalf("expected ECHFirstWriteBypassTLS13 for PSK ClientHello, got verdict=%d err=%v", vPSK, err)
+	}
+	chED := buildTestECHClientHello("www.google.com", true,
+		echTLSExtension{typ: echExtEarlyData, data: nil},
+	)
+	if vED, _, _, err := InspectFirstWriteParsed(chED); err != nil || vED != ECHFirstWriteBypassTLS13 {
+		t.Fatalf("expected ECHFirstWriteBypassTLS13 for early_data ClientHello, got verdict=%d err=%v", vED, err)
 	}
 
 	ch12 := buildTestECHClientHello("legacy.example.com", false)
@@ -75,7 +88,7 @@ func TestInspectFirstWriteAndMaskECH(t *testing.T) {
 		t.Fatalf("HTTP verdict=%d err=%v", verdict, err)
 	}
 
-	// Verify MaskECHClientHello output structure & AEAD decryption matches Xray wire spec.
+	// Verify MaskECHClientHello output structure & Wire v2 AEAD decryption with full ClientHello AAD.
 	target := ECHSpliceTarget{AddrType: ECHAtypDomain, Domain: "www.google.com", Port: 443}
 	masked, err := MaskECHClientHello(ch13, priv.PublicKey(), secret, coverSNI, target, time.Unix(1770000000, 0))
 	if err != nil {
@@ -92,13 +105,19 @@ func TestInspectFirstWriteAndMaskECH(t *testing.T) {
 		t.Fatal("missing ECH extension")
 	}
 	ext := parsed.extensions[parsed.echExtIdx].data
-	if len(ext) < 8+32+2+16 {
-		t.Fatalf("ECH extension too short: %d", len(ext))
+	if binary.BigEndian.Uint16(ext[1:3]) != echKDFHKDFSHA256 || binary.BigEndian.Uint16(ext[3:5]) != echAEADAES128GCM {
+		t.Fatalf("unexpected ECH ciphersuite kdf=0x%04x aead=0x%04x", binary.BigEndian.Uint16(ext[1:3]), binary.BigEndian.Uint16(ext[3:5]))
 	}
-	if ext[5] != echConfigIDFromSecret(secret) {
-		t.Fatalf("config_id mismatch: %d", ext[5])
+	pLen := int(binary.BigEndian.Uint16(ext[40:42]))
+	if pLen < 144 || (pLen-16)%32 != 0 {
+		t.Fatalf("RFC 9849 length invariant failed: pLen=%d", pLen)
 	}
-	ephPub, err := ecdh.X25519().NewPublicKey(ext[8 : 8+32])
+
+	_, echDataOffset, err := parsed.serializeWithECHOffset()
+	if err != nil || echDataOffset < 0 {
+		t.Fatalf("echDataOffset err=%v off=%d", err, echDataOffset)
+	}
+	ephPub, err := ecdh.X25519().NewPublicKey(ext[8:40])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,22 +125,56 @@ func TestInspectFirstWriteAndMaskECH(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, nonce := deriveECHKeyNonce(shared, ext[8:40], priv.PublicKey().Bytes(), ext[0:8], secret)
-	aad := buildECHAAD(coverSNI, ext[0:8])
-	pLen := int(binary.BigEndian.Uint16(ext[40:42]))
-	block, _ := aes.NewCipher(key[:])
-	gcm, _ := cipher.NewGCM(block)
-	pt, err := gcm.Open(nil, nonce[:], ext[42:42+pLen], aad)
+	salt := DeriveECHSpliceSalt(secret)
+	aead, nonce, err := deriveECHAEAD(shared, salt[:], ext[8:40], priv.PublicKey().Bytes(), ext[5])
+	if err != nil {
+		t.Fatal(err)
+	}
+	aad, err := buildECHOuterAAD(masked, echDataOffset, pLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pt, err := aead.Open(nil, nonce, ext[42:42+pLen], aad)
 	if err != nil {
 		t.Fatalf("AEAD open failed: %v", err)
 	}
-	if !bytes.Contains(pt, []byte("www.google.com")) {
-		t.Fatalf("decrypted plaintext does not contain target domain")
+	if pt[0] != echPayloadVersion || !bytes.Contains(pt, []byte("www.google.com")) {
+		t.Fatalf("decrypted plaintext invalid: version=%d", pt[0])
 	}
 
 	// Refuse FakeIP targets.
 	if _, err := MaskECHClientHello(ch13, priv.PublicKey(), secret, coverSNI,
 		ECHSpliceTarget{AddrType: ECHAtypIPv4, IP: netip.MustParseAddr("198.18.0.10"), Port: 443}, time.Now()); err == nil {
 		t.Fatal("expected FakeIP refusal")
+	}
+}
+
+func TestClassifyServerHelloAndHRRMihomo(t *testing.T) {
+	makeSH := func(rnd [32]byte, tls13 bool) []byte {
+		sh := make([]byte, 0, 64)
+		sh = append(sh, 0x03, 0x03)
+		sh = append(sh, rnd[:]...)
+		sh = append(sh, 0x00, 0x13, 0x01, 0x00)
+		if tls13 {
+			sh = append(sh, 0x00, 0x06, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04)
+		} else {
+			sh = append(sh, 0x00, 0x00)
+		}
+		rec := make([]byte, 5+4+len(sh))
+		rec[0], rec[1], rec[2] = 0x16, 0x03, 0x03
+		binary.BigEndian.PutUint16(rec[3:5], uint16(4+len(sh)))
+		rec[5] = 0x02
+		rec[6], rec[7], rec[8] = byte(len(sh)>>16), byte(len(sh)>>8), byte(len(sh))
+		copy(rec[9:], sh)
+		return rec
+	}
+	var rnd [32]byte
+	_, _ = rand.Read(rnd[:])
+	if !IsTLS13ServerHello(makeSH(rnd, true)) {
+		t.Fatal("expected TLS 1.3 ServerHello")
+	}
+	hrr := makeSH(hrrMagicRandom, true)
+	if IsTLS13ServerHello(hrr) || !IsTLS13HelloRetryRequest(hrr) {
+		t.Fatal("HRR must classify as SHHRR, not SHTLS13")
 	}
 }

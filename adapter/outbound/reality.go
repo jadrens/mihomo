@@ -20,9 +20,15 @@ type RealityOptions struct {
 
 func (o RealityOptions) Parse() (*tlsC.RealityConfig, error) {
 	if o.PublicKey != "" {
+		if o.ECHSpliceSecret != "" && len(o.ECHSpliceSecret) < 8 {
+			return nil, errors.New("REALITY ech-splice-secret must be at least 8 characters")
+		}
 		config := new(tlsC.RealityConfig)
 		config.SupportX25519MLKEM768 = o.SupportX25519MLKEM768
 		config.ECHSpliceSecret = o.ECHSpliceSecret
+		if o.ECHSpliceSecret != "" {
+			config.ECHSpliceSalt = tlsC.DeriveECHSpliceSalt(o.ECHSpliceSecret)
+		}
 
 		const x25519ScalarSize = 32
 		publicKey, err := base64.RawURLEncoding.DecodeString(o.PublicKey)
