@@ -3,6 +3,8 @@ package vision
 import (
 	"errors"
 	"net"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/metacubex/mihomo/common/buf"
@@ -17,19 +19,142 @@ const (
 	MinSeedPackets      = 1
 	MaxSeedPackets      = 64
 
+	MinSchemeFrameBytes = 21
+	MaxSchemeFrameBytes = 4096
+	MaxSchemePacketIdx  = 63
+	MaxSchemeItems      = 8
+	MaxContentSplits    = 4
+
 	xrvFlow = "xtls-rprx-vision"
 )
 
+// SchemeItem describes one target frame size range or a "c" checkpoint.
+type SchemeItem struct {
+	CheckMark bool
+	Min       uint32
+	Max       uint32
+}
+
+// ParsedScheme holds parsed per-packet prefix shaping rules.
+type ParsedScheme struct {
+	Stop          uint32
+	HasStop       bool
+	Preface       *SchemeItem
+	Rules         map[uint32][]SchemeItem
+	MaxFrameBytes uint32
+}
+
+func parseSchemeRange(token string) (uint32, uint32, error) {
+	minStr, maxStr, ok := strings.Cut(token, "-")
+	if !ok || minStr == "" || maxStr == "" {
+		return 0, 0, errors.New("VLESS vision-seed scheme: invalid size range " + token)
+	}
+	minVal, err := strconv.ParseUint(minStr, 10, 32)
+	if err != nil {
+		return 0, 0, errors.New("VLESS vision-seed scheme: invalid min size")
+	}
+	maxVal, err := strconv.ParseUint(maxStr, 10, 32)
+	if err != nil {
+		return 0, 0, errors.New("VLESS vision-seed scheme: invalid max size")
+	}
+	if minVal < MinSchemeFrameBytes || maxVal > MaxSchemeFrameBytes || minVal > maxVal {
+		return 0, 0, errors.New("VLESS vision-seed scheme: size range must be ordered within 21-4096 bytes")
+	}
+	return uint32(minVal), uint32(maxVal), nil
+}
+
+// ParseScheme parses and validates AnyTLS-style prefix shaping rules.
+func ParseScheme(lines []string) (*ParsedScheme, error) {
+	if len(lines) == 0 {
+		return nil, nil
+	}
+	s := &ParsedScheme{
+		Rules: make(map[uint32][]SchemeItem),
+	}
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		key, val, ok := strings.Cut(line, "=")
+		if !ok || key == "" || val == "" {
+			return nil, errors.New("VLESS vision-seed scheme: invalid rule syntax")
+		}
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		if key == "stop" {
+			if s.HasStop {
+				return nil, errors.New("VLESS vision-seed scheme: duplicate stop rule")
+			}
+			stopVal, err := strconv.ParseUint(val, 10, 32)
+			if err != nil || stopVal < MinSeedPackets || stopVal > MaxSeedPackets {
+				return nil, errors.New("VLESS vision-seed scheme: stop must be within 1-64")
+			}
+			s.Stop = uint32(stopVal)
+			s.HasStop = true
+			continue
+		}
+		pktIdx, err := strconv.ParseUint(key, 10, 32)
+		if err != nil || strconv.FormatUint(pktIdx, 10) != key || pktIdx > MaxSchemePacketIdx {
+			return nil, errors.New("VLESS vision-seed scheme: packet index must be 0-63")
+		}
+		idx := uint32(pktIdx)
+		if idx == 0 {
+			if s.Preface != nil {
+				return nil, errors.New("VLESS vision-seed scheme: duplicate packet 0 rule")
+			}
+			if strings.Contains(val, ",") {
+				return nil, errors.New("VLESS vision-seed scheme: packet 0 rule must be a single min-max range")
+			}
+			minVal, maxVal, err := parseSchemeRange(val)
+			if err != nil {
+				return nil, err
+			}
+			s.Preface = &SchemeItem{Min: minVal, Max: maxVal}
+			if maxVal > s.MaxFrameBytes {
+				s.MaxFrameBytes = maxVal
+			}
+			continue
+		}
+		if _, exists := s.Rules[idx]; exists {
+			return nil, errors.New("VLESS vision-seed scheme: duplicate packet rule")
+		}
+		parts := strings.Split(val, ",")
+		if len(parts) > MaxSchemeItems {
+			return nil, errors.New("VLESS vision-seed scheme: at most 8 items per packet rule")
+		}
+		items := make([]SchemeItem, 0, len(parts))
+		for _, part := range parts {
+			item := strings.TrimSpace(part)
+			if item == "" {
+				return nil, errors.New("VLESS vision-seed scheme: empty item in packet rule")
+			}
+			if item == "c" {
+				items = append(items, SchemeItem{CheckMark: true})
+				continue
+			}
+			minVal, maxVal, err := parseSchemeRange(item)
+			if err != nil {
+				return nil, err
+			}
+			if maxVal > s.MaxFrameBytes {
+				s.MaxFrameBytes = maxVal
+			}
+			items = append(items, SchemeItem{Min: minVal, Max: maxVal})
+		}
+		s.Rules[idx] = items
+	}
+	return s, nil
+}
+
 // SeedConfig shapes a bounded prefix of one direction's Vision frames.
 type SeedConfig struct {
-	RegularMin uint32 `json:"regular-min,omitempty" yaml:"regular-min,omitempty"`
-	RegularMax uint32 `json:"regular-max,omitempty" yaml:"regular-max,omitempty"`
-	LongMin    uint32 `json:"long-min,omitempty" yaml:"long-min,omitempty"`
-	LongMax    uint32 `json:"long-max,omitempty" yaml:"long-max,omitempty"`
-	DelayMinMs uint32 `json:"delay-min-ms,omitempty" yaml:"delay-min-ms,omitempty"`
-	DelayMaxMs uint32 `json:"delay-max-ms,omitempty" yaml:"delay-max-ms,omitempty"`
-	IntervalMs uint32 `json:"interval-ms,omitempty" yaml:"interval-ms,omitempty"`
-	Packets    uint32 `json:"packets,omitempty" yaml:"packets,omitempty"`
+	RegularMin uint32   `json:"regular-min,omitempty" yaml:"regular-min,omitempty"`
+	RegularMax uint32   `json:"regular-max,omitempty" yaml:"regular-max,omitempty"`
+	LongMin    uint32   `json:"long-min,omitempty" yaml:"long-min,omitempty"`
+	LongMax    uint32   `json:"long-max,omitempty" yaml:"long-max,omitempty"`
+	DelayMinMs uint32   `json:"delay-min-ms,omitempty" yaml:"delay-min-ms,omitempty"`
+	DelayMaxMs uint32   `json:"delay-max-ms,omitempty" yaml:"delay-max-ms,omitempty"`
+	IntervalMs uint32   `json:"interval-ms,omitempty" yaml:"interval-ms,omitempty"`
+	Packets    uint32   `json:"packets,omitempty" yaml:"packets,omitempty"`
+	Scheme     []string `json:"scheme,omitempty" yaml:"scheme,omitempty"`
 }
 
 // Validate checks settings before resolving them into a Vision connection.
@@ -47,6 +172,15 @@ func (c *SeedConfig) Validate(flow string) error {
 	if c.DelayMinMs > c.DelayMaxMs || c.DelayMaxMs > MaxSeedDelayMs || c.IntervalMs > MaxSeedIntervalMs {
 		return errors.New("VLESS vision-seed delay bounds must be ordered, and delay and interval must be within 0-100ms")
 	}
+	if len(c.Scheme) > 0 {
+		if _, err := ParseScheme(c.Scheme); err != nil {
+			return err
+		}
+		if c.Packets > MaxSeedPackets {
+			return errors.New("VLESS vision-seed packets must be within 0-64 when scheme is set")
+		}
+		return nil
+	}
 	if c.Packets < MinSeedPackets || c.Packets > MaxSeedPackets {
 		return errors.New("VLESS vision-seed packets must be within 1-64")
 	}
@@ -55,8 +189,12 @@ func (c *SeedConfig) Validate(flow string) error {
 
 type visionSeed struct {
 	SeedConfig
-	lastWrite time.Time
-	remaining uint32
+	lastWrite   time.Time
+	remaining   uint32
+	scheme      *ParsedScheme
+	stop        uint32
+	writeCount  uint32
+	prefaceSent bool
 }
 
 // SetVisionSeed configures opt-in paced padding for the connection's write side.
@@ -66,9 +204,24 @@ func (vc *Conn) SetVisionSeed(config *SeedConfig) {
 		vc.seed = nil
 		return
 	}
+	parsed, _ := ParseScheme(config.Scheme)
+	stop := config.Packets
+	if parsed != nil {
+		if parsed.HasStop {
+			stop = parsed.Stop
+		} else if stop == 0 {
+			stop = 8
+		}
+	}
+	remaining := config.Packets
+	if parsed != nil && remaining == 0 {
+		remaining = stop
+	}
 	vc.seed = &visionSeed{
 		SeedConfig: *config,
-		remaining:  config.Packets,
+		remaining:  remaining,
+		scheme:     parsed,
+		stop:       stop,
 	}
 }
 

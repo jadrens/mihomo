@@ -49,6 +49,11 @@ func TestVisionSeedValidate(t *testing.T) {
 		{"interval bound", xrvFlow, SeedConfig{IntervalMs: 101, Packets: 8}},
 		{"packet lower bound", xrvFlow, SeedConfig{Packets: 0}},
 		{"packet upper bound", xrvFlow, SeedConfig{Packets: 65}},
+		{"scheme empty rule", xrvFlow, SeedConfig{Scheme: []string{"bad"}}},
+		{"scheme small range", xrvFlow, SeedConfig{Scheme: []string{"1=10-30"}}},
+		{"scheme large range", xrvFlow, SeedConfig{Scheme: []string{"1=100-4097"}}},
+		{"scheme invalid stop", xrvFlow, SeedConfig{Scheme: []string{"stop=0", "1=50-80"}}},
+		{"scheme packet 0 c", xrvFlow, SeedConfig{Scheme: []string{"0=c"}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -219,6 +224,7 @@ func TestVisionSeedWriterSchedulesOnlyPrefix(t *testing.T) {
 	outer := new(timedTestConn)
 	raw := new(visionTestConn)
 	vc := newTestVisionConn(outer, raw)
+	vc.writeOnceUserUUID = make([]byte, 16)
 	vc.ExtendedWriter = N.NewExtendedWriter(outer)
 	vc.isTLS = false
 	vc.isTLS12orAbove = false
@@ -330,4 +336,58 @@ func unpackVisionBlocks(t *testing.T, wire []byte) []visionBlock {
 		wire = wire[blockSize:]
 	}
 	return blocks
+}
+
+func TestVisionSchemePrefaceSplitAndDirect(t *testing.T) {
+	outer := new(timedTestConn)
+	raw := new(visionTestConn)
+	vc := newTestVisionConn(outer, raw)
+	vc.writeOnceUserUUID = make([]byte, 16)
+	vc.ExtendedWriter = N.NewExtendedWriter(outer)
+	vc.SetVisionSeed(&SeedConfig{
+		Scheme: []string{
+			"stop=4",
+			"0=70-70",
+			"1=200-200,300-300,c,90-90",
+			"2=150-150,99-99",
+		},
+	})
+
+	if got := vc.RearHeadroom(); got < 1400 {
+		t.Fatalf("RearHeadroom=%d", got)
+	}
+
+	// Write 1: 300B ClientHello -> should emit 3 separate writes: preface(70B), chunk1(200B), chunk2(300B)
+	ch := make([]byte, 300)
+	ch[0], ch[1], ch[2], ch[3], ch[4], ch[5] = 0x16, 0x03, 0x01, 0x01, 0x27, 0x01
+	writeTestVisionBuffer(t, vc, ch)
+	if len(outer.writes) != 3 {
+		t.Fatalf("got %d separate writes, want 3 (preface + 2 split chunks)", len(outer.writes))
+	}
+	if len(outer.writes[0]) != 70 || len(outer.writes[1]) != 200 || len(outer.writes[2]) != 300 {
+		t.Fatalf("unexpected write lens: %d, %d, %d", len(outer.writes[0]), len(outer.writes[1]), len(outer.writes[2]))
+	}
+	// Preface frame has UUID (16B) + command(0) + content(0) + padding(49)
+	if outer.writes[0][16] != commandPaddingContinue ||
+		binary.BigEndian.Uint16(outer.writes[0][17:19]) != 0 ||
+		binary.BigEndian.Uint16(outer.writes[0][19:21]) != 49 {
+		t.Fatalf("unexpected preface header")
+	}
+
+	// Simulate TLS 1.3 handshake complete before write 2
+	vc.isTLS = true
+	vc.isTLS12orAbove = true
+	vc.enableXTLS = true
+	appRec := testTLSRecord(23, 40)
+	tailRec := testTLSRecord(23, 25)
+	// Manually write combined records so first ends at record boundary and tail goes raw.
+	writeTestVisionBuffer(t, vc, concatBytes(appRec, tailRec))
+	// Notice first record is 45B + second 30B = 75B, both are complete AppData records so cutAt = 75 (entire buffer wraps with commandPaddingDirect).
+	// Now verify cmd on 4th write is commandPaddingDirect and no 5th dummy write was emitted.
+	if len(outer.writes) != 4 {
+		t.Fatalf("expected 4 outer writes (no dummy after direct), got %d", len(outer.writes))
+	}
+	if outer.writes[3][0] != commandPaddingDirect || len(outer.writes[3]) != 150 {
+		t.Fatalf("unexpected direct frame cmd=%d len=%d", outer.writes[3][0], len(outer.writes[3]))
+	}
 }

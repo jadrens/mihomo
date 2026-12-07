@@ -94,14 +94,15 @@ type VlessOption struct {
 }
 
 type VisionSeedOptions struct {
-	RegularMin int `proxy:"regular-min,omitempty"`
-	RegularMax int `proxy:"regular-max,omitempty"`
-	LongMin    int `proxy:"long-min,omitempty"`
-	LongMax    int `proxy:"long-max,omitempty"`
-	DelayMinMs int `proxy:"delay-min-ms,omitempty"`
-	DelayMaxMs int `proxy:"delay-max-ms,omitempty"`
-	IntervalMs int `proxy:"interval-ms,omitempty"`
-	Packets    int `proxy:"packets,omitempty"`
+	RegularMin int      `proxy:"regular-min,omitempty"`
+	RegularMax int      `proxy:"regular-max,omitempty"`
+	LongMin    int      `proxy:"long-min,omitempty"`
+	LongMax    int      `proxy:"long-max,omitempty"`
+	DelayMinMs int      `proxy:"delay-min-ms,omitempty"`
+	DelayMaxMs int      `proxy:"delay-max-ms,omitempty"`
+	IntervalMs int      `proxy:"interval-ms,omitempty"`
+	Packets    int      `proxy:"packets,omitempty"`
+	Scheme     []string `proxy:"scheme,omitempty"`
 }
 
 func (o *VisionSeedOptions) Parse(flow string) (*vision.SeedConfig, error) {
@@ -128,6 +129,7 @@ func (o *VisionSeedOptions) Parse(flow string) (*vision.SeedConfig, error) {
 		DelayMaxMs: uint32(o.DelayMaxMs),
 		IntervalMs: uint32(o.IntervalMs),
 		Packets:    uint32(o.Packets),
+		Scheme:     append([]string(nil), o.Scheme...),
 	}
 	if err := cfg.Validate(flow); err != nil {
 		return nil, err

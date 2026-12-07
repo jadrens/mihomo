@@ -41,14 +41,15 @@ type VlessUser struct {
 }
 
 type VisionSeedOption struct {
-	RegularMin int `inbound:"regular-min,omitempty"`
-	RegularMax int `inbound:"regular-max,omitempty"`
-	LongMin    int `inbound:"long-min,omitempty"`
-	LongMax    int `inbound:"long-max,omitempty"`
-	DelayMinMs int `inbound:"delay-min-ms,omitempty"`
-	DelayMaxMs int `inbound:"delay-max-ms,omitempty"`
-	IntervalMs int `inbound:"interval-ms,omitempty"`
-	Packets    int `inbound:"packets,omitempty"`
+	RegularMin int      `inbound:"regular-min,omitempty"`
+	RegularMax int      `inbound:"regular-max,omitempty"`
+	LongMin    int      `inbound:"long-min,omitempty"`
+	LongMax    int      `inbound:"long-max,omitempty"`
+	DelayMinMs int      `inbound:"delay-min-ms,omitempty"`
+	DelayMaxMs int      `inbound:"delay-max-ms,omitempty"`
+	IntervalMs int      `inbound:"interval-ms,omitempty"`
+	Packets    int      `inbound:"packets,omitempty"`
+	Scheme     []string `inbound:"scheme,omitempty"`
 }
 
 func (o *VisionSeedOption) Build(flow string) (*vision.SeedConfig, error) {
@@ -75,6 +76,7 @@ func (o *VisionSeedOption) Build(flow string) (*vision.SeedConfig, error) {
 		DelayMaxMs: uint32(o.DelayMaxMs),
 		IntervalMs: uint32(o.IntervalMs),
 		Packets:    uint32(o.Packets),
+		Scheme:     append([]string(nil), o.Scheme...),
 	}
 	if err := cfg.Validate(flow); err != nil {
 		return nil, err

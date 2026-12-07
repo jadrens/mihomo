@@ -1,6 +1,7 @@
 package outbound
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -56,7 +57,29 @@ func TestVlessVisionSeedDecode(t *testing.T) {
 			DelayMinMs: 2, DelayMaxMs: 5,
 			IntervalMs: 7, Packets: 8,
 		}
-		if proxy.client.VisionSeed == nil || *proxy.client.VisionSeed != *want {
+		if !reflect.DeepEqual(proxy.client.VisionSeed, want) {
+			t.Fatalf("VisionSeed = %+v, want %+v", proxy.client.VisionSeed, want)
+		}
+	})
+
+	t.Run("scheme", func(t *testing.T) {
+		var option VlessOption
+		err := decoder.Decode(baseMap(map[string]any{
+			"vision-seed": map[string]any{
+				"scheme": []string{"stop=6", "0=70-95", "1=180-320,850-1050,c"},
+			},
+		}), &option)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy, err := NewVless(option)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := &vision.SeedConfig{
+			Scheme: []string{"stop=6", "0=70-95", "1=180-320,850-1050,c"},
+		}
+		if !reflect.DeepEqual(proxy.client.VisionSeed, want) {
 			t.Fatalf("VisionSeed = %+v, want %+v", proxy.client.VisionSeed, want)
 		}
 	})

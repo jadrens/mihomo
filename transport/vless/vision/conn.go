@@ -198,20 +198,221 @@ func (vc *Conn) Write(p []byte) (int, error) {
 	return vc.ExtendedWriter.Write(p)
 }
 
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func (vc *Conn) writeSeedFrame(buffer *buf.Buffer, paced bool) error {
+	if paced {
+		if err := vc.waitSeedSlot(); err != nil {
+			buffer.Release()
+			return err
+		}
+	}
+	if err := vc.ExtendedWriter.WriteBuffer(buffer); err != nil {
+		return err
+	}
+	if paced {
+		vc.markSeedWrite()
+	}
+	return nil
+}
+
+func (vc *Conn) maybeWritePreface() error {
+	seed := vc.seed
+	if seed == nil || seed.scheme == nil || seed.scheme.Preface == nil || seed.prefaceSent {
+		return nil
+	}
+	seed.prefaceSent = true
+	hdrLen := 5
+	if vc.writeOnceUserUUID != nil {
+		hdrLen += len(vc.writeOnceUserUUID)
+	}
+	target := int(randomBetween(seed.scheme.Preface.Min, seed.scheme.Preface.Max))
+	paddingLen := int32(maxInt(0, target-hdrLen))
+	frame := N.NewReadWaitOptions(nil, vc).NewBuffer()
+	writeVisionFrame(frame, commandPaddingContinue, &vc.writeOnceUserUUID, 0, paddingLen)
+	return vc.writeSeedFrame(frame, true)
+}
+
+func (vc *Conn) writeWithScheme(buffer *buf.Buffer) (bool, error) {
+	seed := vc.seed
+	if seed == nil || seed.scheme == nil {
+		return false, nil
+	}
+	if err := vc.maybeWritePreface(); err != nil {
+		buffer.Release()
+		return true, err
+	}
+	seed.writeCount++
+	writeIdx := seed.writeCount
+	if writeIdx >= seed.stop {
+		return false, nil
+	}
+	rule, hasRule := seed.scheme.Rules[writeIdx]
+	if !hasRule {
+		return false, nil
+	}
+
+	vc.FilterTLS(buffer.Bytes())
+	allowDirect := vc.isTLS && vc.enableXTLS
+	cutAt := vc.writeRecords.consume(buffer.Bytes(), &allowDirect)
+	finalCmd := byte(commandPaddingContinue)
+	var directTail *buf.Buffer
+	switch {
+	case cutAt > 0:
+		finalCmd = commandPaddingDirect
+		if cutAt < buffer.Len() {
+			directTail = buffer
+			buffer = takeBufferPrefix(buffer, cutAt, N.NewReadWaitOptions(nil, vc))
+		}
+	case (vc.isTLS && vc.enableXTLS && vc.writeRecords.invalid),
+		(vc.isTLS && !vc.enableXTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3))),
+		(!vc.isTLS12orAbove && vc.packetsToFilter <= 1):
+		finalCmd = commandPaddingEnd
+	}
+	terminates := finalCmd == commandPaddingDirect || finalCmd == commandPaddingEnd
+
+	options := N.NewReadWaitOptions(nil, vc)
+	data := append([]byte(nil), buffer.Bytes()...)
+	buffer.Release()
+
+	offset := 0
+	remaining := len(data)
+	contentSplits := 0
+	for _, item := range rule {
+		if item.CheckMark {
+			if remaining == 0 {
+				break
+			}
+			continue
+		}
+		target := int(randomBetween(item.Min, item.Max))
+		hdrLen := 5
+		if vc.writeOnceUserUUID != nil {
+			hdrLen += len(vc.writeOnceUserUUID)
+		}
+		maxContent := maxInt(1, target-hdrLen)
+		if remaining > maxContent {
+			if contentSplits >= MaxContentSplits-1 {
+				break
+			}
+			chunk := options.NewBuffer()
+			_, _ = chunk.Write(data[offset : offset+maxContent])
+			offset += maxContent
+			remaining -= maxContent
+			contentSplits++
+			writeVisionFrame(chunk, commandPaddingContinue, &vc.writeOnceUserUUID, int32(chunk.Len()), 0)
+			if err := vc.writeSeedFrame(chunk, true); err != nil {
+				if directTail != nil {
+					directTail.Release()
+				}
+				return true, err
+			}
+		} else if remaining > 0 {
+			chunk := options.NewBuffer()
+			_, _ = chunk.Write(data[offset : offset+remaining])
+			contentLen := int32(chunk.Len())
+			paddingLen := int32(maxInt(0, target-hdrLen-int(contentLen)))
+			cmd := byte(commandPaddingContinue)
+			if terminates {
+				cmd = finalCmd
+				vc.writeFilterApplicationData = false
+				if finalCmd == commandPaddingDirect {
+					vc.writeDirect = true
+				}
+			}
+			offset += int(contentLen)
+			remaining = 0
+			contentSplits++
+			writeVisionFrame(chunk, cmd, &vc.writeOnceUserUUID, contentLen, paddingLen)
+			if err := vc.writeSeedFrame(chunk, true); err != nil {
+				if directTail != nil {
+					directTail.Release()
+				}
+				return true, err
+			}
+			if terminates {
+				break
+			}
+		} else {
+			frame := options.NewBuffer()
+			paddingLen := int32(maxInt(0, target-hdrLen))
+			writeVisionFrame(frame, commandPaddingContinue, &vc.writeOnceUserUUID, 0, paddingLen)
+			if err := vc.writeSeedFrame(frame, true); err != nil {
+				if directTail != nil {
+					directTail.Release()
+				}
+				return true, err
+			}
+		}
+	}
+
+	if remaining > 0 {
+		const bufferLimit = xrayBufSize - PaddingHeaderLen
+		var tailBuffers []*buf.Buffer
+		for offset < len(data) {
+			n := minInt(bufferLimit-1, len(data)-offset)
+			b := options.NewBuffer()
+			_, _ = b.Write(data[offset : offset+n])
+			tailBuffers = append(tailBuffers, b)
+			offset += n
+		}
+		for i, b := range tailBuffers {
+			cmd := byte(commandPaddingContinue)
+			if i == len(tailBuffers)-1 && terminates {
+				cmd = finalCmd
+				vc.writeFilterApplicationData = false
+				if finalCmd == commandPaddingDirect {
+					vc.writeDirect = true
+				}
+			}
+			paced := vc.applyPadding(b, cmd, vc.isTLS)
+			if err := vc.writeSeedFrame(b, paced); err != nil {
+				for _, rem := range tailBuffers[i+1:] {
+					rem.Release()
+				}
+				if directTail != nil {
+					directTail.Release()
+				}
+				return true, err
+			}
+		}
+	}
+
+	if vc.writeDirect {
+		vc.ExtendedWriter = N.NewExtendedWriter(vc.netConn)
+		log.Debugln("XTLS Vision direct write start")
+		if directTail != nil {
+			if err := vc.ExtendedWriter.WriteBuffer(directTail); err != nil {
+				return true, err
+			}
+		}
+	}
+	return true, nil
+}
+
 func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 	if vc.writeFilterApplicationData {
 		if buffer.IsEmpty() {
+			if vc.seed != nil && vc.seed.scheme != nil && !vc.seed.prefaceSent {
+				vc.seed.prefaceSent = true
+			}
 			shaped := vc.applyPadding(buffer, commandPaddingContinue, true) // we do a long padding to hide vless header
-			if shaped {
-				if err = vc.waitSeedSlot(); err != nil {
-					buffer.Release()
-					return err
-				}
-			}
-			err = vc.ExtendedWriter.WriteBuffer(buffer)
-			if err == nil && shaped {
-				vc.markSeedWrite()
-			}
+			return vc.writeSeedFrame(buffer, shaped)
+		}
+
+		if handled, err := vc.writeWithScheme(buffer); handled {
 			return err
 		}
 
@@ -308,6 +509,9 @@ func (vc *Conn) RearHeadroom() int {
 		}
 		if int(vc.seed.LongMax) > rearHeadroom {
 			rearHeadroom = int(vc.seed.LongMax)
+		}
+		if vc.seed.scheme != nil && int(vc.seed.scheme.MaxFrameBytes) > rearHeadroom {
+			rearHeadroom = int(vc.seed.scheme.MaxFrameBytes)
 		}
 	}
 	if vc.writeFilterApplicationData { // The writer may be replaced, add the required value for vc.netConn
