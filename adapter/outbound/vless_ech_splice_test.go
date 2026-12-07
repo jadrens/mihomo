@@ -196,6 +196,7 @@ func newTestVlessWithECH(t *testing.T, serverAddr, secret string) (*Vless, *ecdh
 		RealityOpts: RealityOptions{
 			PublicKey:       base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()),
 			ShortID:         "01020304",
+			EnableECHSplice: true,
 			ECHSpliceSecret: secret,
 		},
 	})
@@ -203,6 +204,111 @@ func newTestVlessWithECH(t *testing.T, serverAddr, secret string) (*Vless, *ecdh
 		t.Fatalf("NewVless: %v", err)
 	}
 	return v, priv
+}
+
+func TestVlessRealityEnableECHSpliceFlag(t *testing.T) {
+	priv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	pubB64 := base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
+
+	// 1. enable-ech-splice: true without valid secret must fail.
+	for _, badSecret := range []string{"", "short"} {
+		if _, err := NewVless(VlessOption{
+			Name:       "bad-ech",
+			Server:     "127.0.0.1",
+			Port:       443,
+			UUID:       "11111111-1111-1111-1111-111111111111",
+			Flow:       "xtls-rprx-vision",
+			TLS:        true,
+			ServerName: "cover.example.com",
+			RealityOpts: RealityOptions{
+				PublicKey:       pubB64,
+				EnableECHSplice: true,
+				ECHSpliceSecret: badSecret,
+			},
+		}); err == nil {
+			t.Fatalf("expected error for EnableECHSplice=true with secret %q", badSecret)
+		}
+	}
+
+	// 2. Omitted enable-ech-splice with valid secret defaults to false.
+	vOmitted, err := NewVless(VlessOption{
+		Name:       "omitted-ech",
+		Server:     "127.0.0.1",
+		Port:       443,
+		UUID:       "11111111-1111-1111-1111-111111111111",
+		Flow:       "xtls-rprx-vision",
+		TLS:        true,
+		ServerName: "cover.example.com",
+		RealityOpts: RealityOptions{
+			PublicKey:       pubB64,
+			ECHSpliceSecret: "valid-secret-123",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewVless omitted: %v", err)
+	}
+	if vOmitted.realityConfig.EnableECHSplice {
+		t.Fatal("expected EnableECHSplice to default to false when omitted")
+	}
+
+	// 3. Explicit enable-ech-splice: false with valid secret stays disabled and bypasses dialECHSplice.
+	withMockEnhancer(t, &mockFakeIPEnhancer{fakeIP: true, prefix: netip.MustParsePrefix("28.0.0.0/24")})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port := 0
+	for i := 0; i < len(portStr); i++ {
+		port = port*10 + int(portStr[i]-'0')
+	}
+	sawWireCh := make(chan []byte, 1)
+	go func() {
+		c, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 4096)
+		n, _ := c.Read(buf)
+		sawWireCh <- append([]byte(nil), buf[:n]...)
+	}()
+	vDisabled, err := NewVless(VlessOption{
+		Name:              "disabled-ech",
+		Server:            host,
+		Port:              port,
+		UUID:              "11111111-1111-1111-1111-111111111111",
+		Flow:              "xtls-rprx-vision",
+		TLS:               true,
+		ServerName:        "cover.example.com",
+		ClientFingerprint: "chrome",
+		RealityOpts: RealityOptions{
+			PublicKey:       pubB64,
+			ShortID:         "01020304",
+			EnableECHSplice: false,
+			ECHSpliceSecret: "valid-secret-123",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewVless disabled: %v", err)
+	}
+	if vDisabled.realityConfig.EnableECHSplice {
+		t.Fatal("expected EnableECHSplice == false")
+	}
+	// DialContext goes straight into standard REALITY handshake rather than returning lazy echSpliceConn.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, _ = vDisabled.DialContext(ctx, &C.Metadata{
+		NetWork: C.TCP,
+		Host:    "www.google.com",
+		DstPort: 443,
+		DNSMode: C.DNSFakeIP,
+	})
+	wire := <-sawWireCh
+	if len(wire) < 9 || wire[0] != 0x16 {
+		t.Fatalf("expected standard REALITY ClientHello on wire when EnableECHSplice=false")
+	}
 }
 
 func TestVlessECHSpliceRequiresFakeIP(t *testing.T) {

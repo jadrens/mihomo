@@ -15,18 +15,20 @@ type RealityOptions struct {
 	ShortID   string `proxy:"short-id,omitempty"`
 
 	SupportX25519MLKEM768 bool   `proxy:"support-x25519mlkem768,omitempty"`
+	EnableECHSplice       bool   `proxy:"enable-ech-splice,omitempty"`
 	ECHSpliceSecret       string `proxy:"ech-splice-secret,omitempty"`
 }
 
 func (o RealityOptions) Parse() (*tlsC.RealityConfig, error) {
 	if o.PublicKey != "" {
-		if o.ECHSpliceSecret != "" && len(o.ECHSpliceSecret) < 8 {
-			return nil, errors.New("REALITY ech-splice-secret must be at least 8 characters")
+		if o.EnableECHSplice && len(o.ECHSpliceSecret) < 8 {
+			return nil, errors.New("REALITY enable-ech-splice requires ech-splice-secret of at least 8 characters")
 		}
 		config := new(tlsC.RealityConfig)
 		config.SupportX25519MLKEM768 = o.SupportX25519MLKEM768
-		config.ECHSpliceSecret = o.ECHSpliceSecret
-		if o.ECHSpliceSecret != "" {
+		config.EnableECHSplice = o.EnableECHSplice
+		if o.EnableECHSplice {
+			config.ECHSpliceSecret = o.ECHSpliceSecret
 			config.ECHSpliceSalt = tlsC.DeriveECHSpliceSalt(o.ECHSpliceSecret)
 		}
 
