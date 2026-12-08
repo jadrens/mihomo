@@ -3,9 +3,13 @@ package vision
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"io"
 	"net"
+	"os"
 	"testing"
 
+	"github.com/metacubex/mihomo/common/buf"
 	N "github.com/metacubex/mihomo/common/net"
 )
 
@@ -135,9 +139,9 @@ func TestVisionHandshakeFlightStaysPadded(t *testing.T) {
 			vc := newTestVisionConn(outer, raw)
 
 			writeTestVisionBuffer(t, vc, tc.flight)
-			if vc.writeDirect || !vc.writeFilterApplicationData {
+			if vc.writeDirect.Load() || !vc.writeFilterApplicationData.Load() {
 				t.Fatalf("handshake flight triggered premature switch: writeDirect=%v writeFilterApplicationData=%v",
-					vc.writeDirect, vc.writeFilterApplicationData)
+					vc.writeDirect.Load(), vc.writeFilterApplicationData.Load())
 			}
 			if raw.output.Len() != 0 {
 				t.Fatalf("raw writer received %d bytes during handshake flight", raw.output.Len())
@@ -172,9 +176,9 @@ func TestVisionInvalidInnerStreamEndsPaddingWithoutDirect(t *testing.T) {
 	first := []byte("not a valid tls record payload")
 	second := []byte("following unpadded outer payload")
 	writeTestVisionBuffer(t, vc, first)
-	if vc.writeDirect || vc.writeFilterApplicationData {
+	if vc.writeDirect.Load() || vc.writeFilterApplicationData.Load() {
 		t.Fatalf("unexpected state after invalid stream: writeDirect=%v writeFilterApplicationData=%v",
-			vc.writeDirect, vc.writeFilterApplicationData)
+			vc.writeDirect.Load(), vc.writeFilterApplicationData.Load())
 	}
 	writeTestVisionBuffer(t, vc, second)
 
@@ -200,16 +204,17 @@ func TestVisionInvalidInnerStreamEndsPaddingWithoutDirect(t *testing.T) {
 }
 
 func newTestVisionConn(outer, raw net.Conn) *Conn {
-	return &Conn{
-		Conn:                       outer,
-		ExtendedWriter:             N.NewExtendedWriter(outer),
-		netConn:                    raw,
-		isTLS:                      true,
-		isTLS12orAbove:             true,
-		enableXTLS:                 true,
-		writeFilterApplicationData: true,
-		closeCh:                    make(chan struct{}),
+	vc := &Conn{
+		Conn:           outer,
+		ExtendedWriter: N.NewExtendedWriter(outer),
+		netConn:        raw,
+		closeCh:        make(chan struct{}),
 	}
+	vc.isTLS.Store(true)
+	vc.isTLS12orAbove.Store(true)
+	vc.enableXTLS.Store(true)
+	vc.writeFilterApplicationData.Store(true)
+	return vc
 }
 
 func writeTestVisionBuffer(t *testing.T, vc *Conn, data []byte) {
@@ -290,15 +295,15 @@ func TestVisionCommandPaddingEndUnwrapAndCloseNotify(t *testing.T) {
 	outer := &closeTrackConn{}
 	raw := &closeTrackConn{}
 	vc := &Conn{
-		Conn:                       outer,
-		netConn:                    raw,
-		ExtendedReader:             N.NewExtendedReader(outer),
-		ExtendedWriter:             N.NewExtendedWriter(outer),
-		readProcess:                false,
-		readLastCommand:            commandPaddingEnd,
-		writeFilterApplicationData: false,
-		writeDirect:                false,
+		Conn:           outer,
+		netConn:        raw,
+		ExtendedReader: N.NewExtendedReader(outer),
+		ExtendedWriter: N.NewExtendedWriter(outer),
 	}
+	vc.readProcess.Store(false)
+	vc.readLastCommand.Store(uint32(commandPaddingEnd))
+	vc.writeFilterApplicationData.Store(false)
+	vc.writeDirect.Store(false)
 
 	if !vc.ReaderReplaceable() || !vc.WriterReplaceable() {
 		t.Fatal("expected ReaderReplaceable and WriterReplaceable true after commandPaddingEnd")
@@ -320,13 +325,13 @@ func TestVisionCommandPaddingEndUnwrapAndCloseNotify(t *testing.T) {
 	outer2 := &closeTrackConn{}
 	raw2 := &closeTrackConn{}
 	vcDirect := &Conn{
-		Conn:                       outer2,
-		netConn:                    raw2,
-		readProcess:                false,
-		readLastCommand:            commandPaddingDirect,
-		writeFilterApplicationData: false,
-		writeDirect:                true,
+		Conn:    outer2,
+		netConn: raw2,
 	}
+	vcDirect.readProcess.Store(false)
+	vcDirect.readLastCommand.Store(uint32(commandPaddingDirect))
+	vcDirect.writeFilterApplicationData.Store(false)
+	vcDirect.writeDirect.Store(true)
 	if vcDirect.UpstreamReader() != raw2 || vcDirect.UpstreamWriter() != raw2 {
 		t.Fatal("expected XTLS direct UpstreamReader/Writer to return raw netConn")
 	}
@@ -335,5 +340,151 @@ func TestVisionCommandPaddingEndUnwrapAndCloseNotify(t *testing.T) {
 	}
 	if outer2.closed || !raw2.closed {
 		t.Fatalf("expected direct Close() to close raw netConn directly: outer=%v raw=%v", outer2.closed, raw2.closed)
+	}
+}
+
+type scriptedReadConn struct {
+	net.Conn
+	reads []struct {
+		data []byte
+		err  error
+	}
+}
+
+func (c *scriptedReadConn) Read(p []byte) (int, error) {
+	if len(c.reads) == 0 {
+		return 0, io.EOF
+	}
+	step := c.reads[0]
+	c.reads = c.reads[1:]
+	n := copy(p, step.data)
+	return n, step.err
+}
+func (c *scriptedReadConn) Write(p []byte) (int, error) { return len(p), nil }
+func (c *scriptedReadConn) Close() error                { return nil }
+
+func TestVisionConnRound2Regressions(t *testing.T) {
+	// 1. ReadBuffer with small buffer preserves timeout/reset error (not io.EOF) when n == 0,
+	//    and preserves underlying error alongside partial read when n > 0.
+	rc1 := &scriptedReadConn{reads: []struct {
+		data []byte
+		err  error
+	}{
+		{data: nil, err: os.ErrDeadlineExceeded},
+	}}
+	vc1 := &Conn{
+		Conn:                 rc1,
+		ExtendedReader:       N.NewExtendedReader(rc1),
+		readRemainingContent: 500,
+	}
+	vc1.readProcess.Store(true)
+	smallBuf := buf.NewSize(64)
+	defer smallBuf.Release()
+	if err := vc1.ReadBuffer(smallBuf); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("ReadBuffer n=0 err=%v, want os.ErrDeadlineExceeded", err)
+	}
+	if vc1.readRemainingBuffer != nil {
+		t.Fatal("expected readRemainingBuffer to be cleared on n=0 error")
+	}
+
+	wantPartialErr := errors.New("partial reset error")
+	rc2 := &scriptedReadConn{reads: []struct {
+		data []byte
+		err  error
+	}{
+		{data: []byte("0123456789"), err: wantPartialErr},
+	}}
+	vc2 := &Conn{
+		Conn:                 rc2,
+		ExtendedReader:       N.NewExtendedReader(rc2),
+		readRemainingContent: 500,
+	}
+	vc2.readProcess.Store(true)
+	smallBuf2 := buf.NewSize(64)
+	defer smallBuf2.Release()
+	if err := vc2.ReadBuffer(smallBuf2); !errors.Is(err, wantPartialErr) || string(smallBuf2.Bytes()) != "0123456789" {
+		t.Fatalf("ReadBuffer partial err=%v data=%q, want err=%v data=0123456789", err, string(smallBuf2.Bytes()), wantPartialErr)
+	}
+
+	// 2. writeWithScheme on a >28KB unsplit buffer with cutAt < buffer.Len() must not panic in takeBufferPrefix.
+	outer, raw := new(visionTestConn), new(visionTestConn)
+	vcScheme := newTestVisionConn(outer, raw)
+	vcScheme.ExtendedReader = N.NewExtendedReader(outer)
+	vcScheme.SetVisionSeed(&SeedConfig{
+		Scheme:  []string{"1=100-120"},
+		Packets: 2,
+	})
+	bigTLS := testTLSRecord(23, 16401)
+	tailTLS := testTLSRecord(23, 64)
+	unsplit := buf.As(concatBytes(bigTLS, tailTLS))
+	if err := vcScheme.WriteBuffer(unsplit); err != nil {
+		t.Fatalf("WriteBuffer with writeWithScheme large cutAt failed: %v", err)
+	}
+	wrapped, cmds := unpackVisionWire(t, outer.output.Bytes())
+	if len(cmds) == 0 || cmds[len(cmds)-1] != commandPaddingDirect {
+		t.Fatalf("cmds = %v, want trailing commandPaddingDirect", cmds)
+	}
+	if !bytes.Equal(wrapped, bigTLS) || !bytes.Equal(raw.output.Bytes(), tailTLS) {
+		t.Fatalf("mismatch wrapped=%d/%d raw=%d/%d", len(wrapped), len(bigTLS), raw.output.Len(), len(tailTLS))
+	}
+
+	// 3. Upstream() must return vc.Conn (not raw netConn) while readProcess is still true.
+	vcUp := &Conn{Conn: outer, netConn: raw}
+	vcUp.readProcess.Store(true)
+	vcUp.readLastCommand.Store(uint32(commandPaddingDirect))
+	if vcUp.Upstream() != outer {
+		t.Fatal("Upstream() returned raw netConn while readProcess is still true")
+	}
+	vcUp.readProcess.Store(false)
+	if vcUp.Upstream() != raw {
+		t.Fatal("Upstream() did not return raw netConn after readProcess finished with commandPaddingDirect")
+	}
+
+	// 4. ReadBuffer with (n > 0, io.EOF) delivers all bytes cleanly with err == nil first.
+	rcEOF := &scriptedReadConn{reads: []struct {
+		data []byte
+		err  error
+	}{
+		{data: []byte("final-bytes"), err: io.EOF},
+	}}
+	vcEOF := &Conn{
+		Conn:                 rcEOF,
+		ExtendedReader:       N.NewExtendedReader(rcEOF),
+		readRemainingContent: 11,
+	}
+	vcEOF.readProcess.Store(true)
+	bufEOF := buf.NewSize(64)
+	defer bufEOF.Release()
+	if err := vcEOF.ReadBuffer(bufEOF); err != nil || string(bufEOF.Bytes()) != "final-bytes" {
+		t.Fatalf("ReadBuffer (n>0, io.EOF) err=%v data=%q, want nil / final-bytes", err, string(bufEOF.Bytes()))
+	}
+
+	// 5. ReadBuffer with n > buffer.FreeLen() and non-EOF error drains all chunks before surfacing error.
+	wantBigErr := errors.New("trailing reset error")
+	bigPayload := bytes.Repeat([]byte("A"), 100)
+	rcBig := &scriptedReadConn{reads: []struct {
+		data []byte
+		err  error
+	}{
+		{data: bigPayload, err: wantBigErr},
+	}}
+	vcBig := &Conn{
+		Conn:                 rcBig,
+		ExtendedReader:       N.NewExtendedReader(rcBig),
+		readRemainingContent: 500,
+	}
+	vcBig.readProcess.Store(true)
+	chunk1 := buf.NewSize(64)
+	defer chunk1.Release()
+	if err := vcBig.ReadBuffer(chunk1); err != nil || chunk1.Len() != 64 {
+		t.Fatalf("chunk1 err=%v len=%d, want nil len=64", err, chunk1.Len())
+	}
+	chunk2 := buf.NewSize(64)
+	defer chunk2.Release()
+	if err := vcBig.ReadBuffer(chunk2); !errors.Is(err, wantBigErr) || chunk2.Len() != 36 {
+		t.Fatalf("chunk2 err=%v len=%d, want %v len=36", err, chunk2.Len(), wantBigErr)
+	}
+	if vcBig.readRemainingBuffer != nil || vcBig.readPendingErr != nil {
+		t.Fatal("expected readRemainingBuffer and readPendingErr to be cleared after final drain")
 	}
 }

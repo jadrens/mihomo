@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/metacubex/mihomo/common/buf"
@@ -32,35 +33,54 @@ type Conn struct {
 	input    *bytes.Reader // &tlsConn.input or nil
 	rawInput *bytes.Buffer // &tlsConn.rawInput or nil
 
-	packetsToFilter            int
-	isTLS                      bool
-	isTLS12orAbove             bool
-	enableXTLS                 bool
-	disableXTLS                bool
+	filterMu                   sync.Mutex
+	packetsToFilter            atomic.Int32
+	isTLS                      atomic.Bool
+	isTLS12orAbove             atomic.Bool
+	enableXTLS                 atomic.Bool
+	disableXTLS                atomic.Bool
 	cipher                     uint16
 	remainingServerHello       uint16
 	readRemainingBuffer        *buf.Buffer
+	readPendingErr             error
 	readRemainingContent       int
 	readRemainingPadding       int
-	readProcess                bool
-	readFilterUUID             bool
-	readLastCommand            byte
-	writeFilterApplicationData bool
+	readProcess                atomic.Bool
+	readFilterUUID             atomic.Bool
+	readLastCommand            atomic.Uint32
+	writeFilterApplicationData atomic.Bool
 	writeRecords               tlsRecordBoundary
-	writeDirect                bool
+	writeDirect                atomic.Bool
 	writeOnceUserUUID          []byte
+	hasWriteOnceUUID           atomic.Bool
 	seed                       *visionSeed
 	closeOnce                  sync.Once
 	closeCh                    chan struct{}
 }
 
+func (vc *Conn) writeFrame(buffer *buf.Buffer, command byte, contentLen, paddingLen int32) {
+	if vc.writeOnceUserUUID != nil {
+		vc.hasWriteOnceUUID.Store(false)
+	}
+	writeVisionFrame(buffer, command, &vc.writeOnceUserUUID, contentLen, paddingLen)
+}
+
+func (vc *Conn) applyPaddingDefault(buffer *buf.Buffer, command byte, longPadding bool) {
+	if vc.writeOnceUserUUID != nil {
+		vc.hasWriteOnceUUID.Store(false)
+	}
+	ApplyPadding(buffer, command, &vc.writeOnceUserUUID, longPadding)
+}
+
 func (vc *Conn) DisableXTLS() {
-	vc.disableXTLS = true
-	vc.enableXTLS = false
+	vc.filterMu.Lock()
+	vc.disableXTLS.Store(true)
+	vc.enableXTLS.Store(false)
+	vc.filterMu.Unlock()
 }
 
 func (vc *Conn) Read(b []byte) (int, error) {
-	if vc.readProcess {
+	if vc.readProcess.Load() {
 		buffer := buf.With(b)
 		err := vc.ReadBuffer(buffer)
 		if unsafe.SliceData(buffer.Bytes()) != unsafe.SliceData(b) { // buffer.Bytes() not at the beginning of b
@@ -77,7 +97,16 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 		if vc.readRemainingBuffer.IsEmpty() {
 			vc.readRemainingBuffer.Release()
 			vc.readRemainingBuffer = nil
+			if err == nil && vc.readPendingErr != nil {
+				err = vc.readPendingErr
+				vc.readPendingErr = nil
+			}
 		}
+		return err
+	}
+	if vc.readPendingErr != nil {
+		err := vc.readPendingErr
+		vc.readPendingErr = nil
 		return err
 	}
 	if vc.readRemainingContent > 0 {
@@ -98,10 +127,25 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 		readBuffer.Truncate(n)
 		vc.readRemainingContent -= n
 		vc.FilterTLS(readBuffer.Bytes())
+		if n > 0 && errors.Is(err, io.EOF) {
+			err = nil
+		}
 		if vc.readRemainingBuffer != nil {
-			innerErr := vc.ReadBuffer(buffer) // back to top but not losing err
-			if err != nil {
-				err = innerErr
+			if n == 0 {
+				vc.readRemainingBuffer.Release()
+				vc.readRemainingBuffer = nil
+				return err
+			}
+			innerErr := vc.ReadBuffer(buffer) // back to top without losing err
+			if innerErr != nil {
+				if vc.readRemainingBuffer != nil && err != nil {
+					vc.readPendingErr = err
+				}
+				return innerErr
+			}
+			if vc.readRemainingBuffer != nil && err != nil {
+				vc.readPendingErr = err
+				return nil
 			}
 		}
 		return err
@@ -113,12 +157,12 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 		}
 		vc.readRemainingPadding -= int(n)
 	}
-	if vc.readProcess {
-		switch vc.readLastCommand {
+	if vc.readProcess.Load() {
+		switch byte(vc.readLastCommand.Load()) {
 		case commandPaddingContinue:
 			//if vc.isTLS || vc.packetsToFilter > 0 {
 			need := PaddingHeaderLen
-			if !vc.readFilterUUID {
+			if !vc.readFilterUUID.Load() {
 				need = PaddingHeaderLen - uuid.Size
 			}
 			var header []byte
@@ -131,8 +175,8 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 			if err != nil {
 				return err
 			}
-			if vc.readFilterUUID {
-				vc.readFilterUUID = false
+			if vc.readFilterUUID.Load() {
+				vc.readFilterUUID.Store(false)
 				if !bytes.Equal(vc.userUUID.Bytes(), header[:uuid.Size]) {
 					err = fmt.Errorf("XTLS Vision server responded unknown UUID: %s", uuid.FromBytesOrNil(header[:uuid.Size]))
 					log.Errorln(err.Error())
@@ -142,17 +186,20 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 			}
 			vc.readRemainingPadding = int(binary.BigEndian.Uint16(header[3:]))
 			vc.readRemainingContent = int(binary.BigEndian.Uint16(header[1:]))
-			vc.readLastCommand = header[0]
+			vc.readLastCommand.Store(uint32(header[0]))
 			if log.Level() == log.DEBUG {
 				log.Debugln("XTLS Vision read padding: command=%d, payloadLen=%d, paddingLen=%d",
-					vc.readLastCommand, vc.readRemainingContent, vc.readRemainingPadding)
+					header[0], vc.readRemainingContent, vc.readRemainingPadding)
 			}
 			return vc.ReadBuffer(buffer)
 			//}
 		case commandPaddingEnd:
-			vc.readProcess = false
+			vc.readProcess.Store(false)
 			return vc.ReadBuffer(buffer)
 		case commandPaddingDirect:
+			if vc.disableXTLS.Load() {
+				return errors.New("vision: direct copy rejected when XTLS is disabled")
+			}
 			needReturn := false
 			if vc.input != nil {
 				_, err := buffer.ReadOnceFrom(vc.input)
@@ -183,7 +230,7 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 				}
 			}
 			if vc.input == nil && vc.rawInput == nil {
-				vc.readProcess = false
+				vc.readProcess.Store(false)
 				vc.ExtendedReader = N.NewExtendedReader(vc.netConn)
 				if log.Level() == log.DEBUG {
 					log.Debugln("XTLS Vision direct read start")
@@ -193,7 +240,7 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 				return nil
 			}
 		default:
-			err := fmt.Errorf("XTLS Vision read unknown command: %d", vc.readLastCommand)
+			err := fmt.Errorf("XTLS Vision read unknown command: %d", vc.readLastCommand.Load())
 			log.Debugln(err.Error())
 			return err
 		}
@@ -202,7 +249,7 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 }
 
 func (vc *Conn) Write(p []byte) (int, error) {
-	if vc.writeFilterApplicationData {
+	if vc.writeFilterApplicationData.Load() {
 		return N.WriteBuffer(vc, buf.As(p))
 	}
 	return vc.ExtendedWriter.Write(p)
@@ -251,7 +298,7 @@ func (vc *Conn) maybeWritePreface() error {
 	target := int(randomBetween(seed.scheme.Preface.Min, seed.scheme.Preface.Max))
 	paddingLen := int32(maxInt(0, target-hdrLen))
 	frame := N.NewReadWaitOptions(nil, vc).NewBuffer()
-	writeVisionFrame(frame, commandPaddingContinue, &vc.writeOnceUserUUID, 0, paddingLen)
+	vc.writeFrame(frame, commandPaddingContinue, 0, paddingLen)
 	return vc.writeSeedFrame(frame, true)
 }
 
@@ -275,27 +322,35 @@ func (vc *Conn) writeWithScheme(buffer *buf.Buffer) (bool, error) {
 	}
 
 	vc.FilterTLS(buffer.Bytes())
-	allowDirect := vc.isTLS && vc.enableXTLS
+	isTLS := vc.isTLS.Load()
+	enableXTLS := vc.enableXTLS.Load()
+	allowDirect := isTLS && enableXTLS
 	cutAt := vc.writeRecords.consume(buffer.Bytes(), &allowDirect)
 	finalCmd := byte(commandPaddingContinue)
 	var directTail *buf.Buffer
+	var data []byte
+	endPadding := isTLS && !enableXTLS && (vc.writeRecords.sawAppData || vc.writeRecords.invalid)
 	switch {
 	case cutAt > 0:
 		finalCmd = commandPaddingDirect
 		if cutAt < buffer.Len() {
+			data = append([]byte(nil), buffer.Bytes()[:cutAt]...)
+			buffer.Advance(cutAt)
 			directTail = buffer
-			buffer = takeBufferPrefix(buffer, cutAt, N.NewReadWaitOptions(nil, vc))
 		}
-	case (vc.isTLS && vc.enableXTLS && vc.writeRecords.invalid),
-		(vc.isTLS && !vc.enableXTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3))),
-		(!vc.isTLS12orAbove && vc.packetsToFilter <= 1):
+	case (isTLS && enableXTLS && vc.writeRecords.invalid),
+		endPadding,
+		(isTLS && !enableXTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3))),
+		(!vc.isTLS12orAbove.Load() && vc.packetsToFilter.Load() <= 1):
 		finalCmd = commandPaddingEnd
 	}
 	terminates := finalCmd == commandPaddingDirect || finalCmd == commandPaddingEnd
 
 	options := N.NewReadWaitOptions(nil, vc)
-	data := append([]byte(nil), buffer.Bytes()...)
-	buffer.Release()
+	if directTail == nil {
+		data = append([]byte(nil), buffer.Bytes()...)
+		buffer.Release()
+	}
 
 	offset := 0
 	remaining := len(data)
@@ -322,7 +377,7 @@ func (vc *Conn) writeWithScheme(buffer *buf.Buffer) (bool, error) {
 			offset += maxContent
 			remaining -= maxContent
 			contentSplits++
-			writeVisionFrame(chunk, commandPaddingContinue, &vc.writeOnceUserUUID, int32(chunk.Len()), 0)
+			vc.writeFrame(chunk, commandPaddingContinue, int32(chunk.Len()), 0)
 			if err := vc.writeSeedFrame(chunk, true); err != nil {
 				if directTail != nil {
 					directTail.Release()
@@ -337,15 +392,15 @@ func (vc *Conn) writeWithScheme(buffer *buf.Buffer) (bool, error) {
 			cmd := byte(commandPaddingContinue)
 			if terminates {
 				cmd = finalCmd
-				vc.writeFilterApplicationData = false
+				vc.writeFilterApplicationData.Store(false)
 				if finalCmd == commandPaddingDirect {
-					vc.writeDirect = true
+					vc.writeDirect.Store(true)
 				}
 			}
 			offset += int(contentLen)
 			remaining = 0
 			contentSplits++
-			writeVisionFrame(chunk, cmd, &vc.writeOnceUserUUID, contentLen, paddingLen)
+			vc.writeFrame(chunk, cmd, contentLen, paddingLen)
 			if err := vc.writeSeedFrame(chunk, true); err != nil {
 				if directTail != nil {
 					directTail.Release()
@@ -358,7 +413,7 @@ func (vc *Conn) writeWithScheme(buffer *buf.Buffer) (bool, error) {
 		} else {
 			frame := options.NewBuffer()
 			paddingLen := int32(maxInt(0, target-hdrLen))
-			writeVisionFrame(frame, commandPaddingContinue, &vc.writeOnceUserUUID, 0, paddingLen)
+			vc.writeFrame(frame, commandPaddingContinue, 0, paddingLen)
 			if err := vc.writeSeedFrame(frame, true); err != nil {
 				if directTail != nil {
 					directTail.Release()
@@ -382,12 +437,12 @@ func (vc *Conn) writeWithScheme(buffer *buf.Buffer) (bool, error) {
 			cmd := byte(commandPaddingContinue)
 			if i == len(tailBuffers)-1 && terminates {
 				cmd = finalCmd
-				vc.writeFilterApplicationData = false
+				vc.writeFilterApplicationData.Store(false)
 				if finalCmd == commandPaddingDirect {
-					vc.writeDirect = true
+					vc.writeDirect.Store(true)
 				}
 			}
-			paced := vc.applyPadding(b, cmd, vc.isTLS)
+			paced := vc.applyPadding(b, cmd, isTLS)
 			if err := vc.writeSeedFrame(b, paced); err != nil {
 				for _, rem := range tailBuffers[i+1:] {
 					rem.Release()
@@ -400,7 +455,7 @@ func (vc *Conn) writeWithScheme(buffer *buf.Buffer) (bool, error) {
 		}
 	}
 
-	if vc.writeDirect {
+	if vc.writeDirect.Load() {
 		vc.ExtendedWriter = N.NewExtendedWriter(vc.netConn)
 		if log.Level() == log.DEBUG {
 			log.Debugln("XTLS Vision direct write start")
@@ -415,7 +470,7 @@ func (vc *Conn) writeWithScheme(buffer *buf.Buffer) (bool, error) {
 }
 
 func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
-	if vc.writeFilterApplicationData {
+	if vc.writeFilterApplicationData.Load() {
 		if buffer.IsEmpty() {
 			if vc.seed != nil && vc.seed.scheme != nil && !vc.seed.prefaceSent {
 				vc.seed.prefaceSent = true
@@ -429,7 +484,9 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 		}
 
 		vc.FilterTLS(buffer.Bytes())
-		allowDirect := vc.isTLS && vc.enableXTLS
+		isTLS := vc.isTLS.Load()
+		enableXTLS := vc.enableXTLS.Load()
+		allowDirect := isTLS && enableXTLS
 		buffers := vc.ReshapeBuffer(buffer)
 		applyPadding := true
 		for i, buffer := range buffers {
@@ -438,24 +495,26 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 			shaped := false
 			if applyPadding {
 				cutAt := vc.writeRecords.consume(buffer.Bytes(), &allowDirect)
+				endPadding := isTLS && !enableXTLS && (vc.writeRecords.sawAppData || vc.writeRecords.invalid)
 				switch {
 				case cutAt > 0:
 					command = commandPaddingDirect
-					vc.writeDirect = true
-					vc.writeFilterApplicationData = false
+					vc.writeDirect.Store(true)
+					vc.writeFilterApplicationData.Store(false)
 					applyPadding = false
 					if cutAt < buffer.Len() {
 						directTail = buffer
 						buffer = takeBufferPrefix(buffer, cutAt, N.NewReadWaitOptions(nil, vc))
 					}
-				case vc.isTLS && vc.enableXTLS && vc.writeRecords.invalid,
-					vc.isTLS && !vc.enableXTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)),
-					!vc.isTLS12orAbove && vc.packetsToFilter <= 1:
+				case isTLS && enableXTLS && vc.writeRecords.invalid,
+					endPadding,
+					isTLS && !enableXTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)),
+					!vc.isTLS12orAbove.Load() && vc.packetsToFilter.Load() <= 1:
 					command = commandPaddingEnd
-					vc.writeFilterApplicationData = false
+					vc.writeFilterApplicationData.Store(false)
 					applyPadding = false
 				}
-				shaped = vc.applyPadding(buffer, command, vc.isTLS)
+				shaped = vc.applyPadding(buffer, command, isTLS)
 			}
 
 			if shaped {
@@ -504,10 +563,10 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 
 func (vc *Conn) FrontHeadroom() int {
 	fontHeadroom := PaddingHeaderLen - uuid.Size
-	if vc.readFilterUUID || vc.writeOnceUserUUID != nil {
+	if vc.readFilterUUID.Load() || vc.hasWriteOnceUUID.Load() {
 		fontHeadroom = PaddingHeaderLen
 	}
-	if vc.writeFilterApplicationData { // The writer may be replaced, add the required value for vc.netConn
+	if vc.writeFilterApplicationData.Load() { // The writer may be replaced, add the required value for vc.netConn
 		if abs := N.CalculateFrontHeadroom(vc.netConn) - N.CalculateFrontHeadroom(vc.Conn); abs > 0 {
 			fontHeadroom += abs
 		}
@@ -516,7 +575,7 @@ func (vc *Conn) FrontHeadroom() int {
 }
 
 func (vc *Conn) RearHeadroom() int {
-	if !vc.writeFilterApplicationData {
+	if !vc.writeFilterApplicationData.Load() {
 		return 0
 	}
 	rearHeadroom := 500 + 900
@@ -538,7 +597,7 @@ func (vc *Conn) RearHeadroom() int {
 }
 
 func (vc *Conn) NeedHandshake() bool {
-	return vc.writeOnceUserUUID != nil
+	return vc.hasWriteOnceUUID.Load()
 }
 
 func (vc *Conn) NeedAdditionalReadDeadline() bool {
@@ -546,22 +605,22 @@ func (vc *Conn) NeedAdditionalReadDeadline() bool {
 }
 
 func (vc *Conn) Upstream() any {
-	if vc.writeDirect ||
-		vc.readLastCommand == commandPaddingDirect {
+	if vc.writeDirect.Load() ||
+		(!vc.readProcess.Load() && byte(vc.readLastCommand.Load()) == commandPaddingDirect) {
 		return vc.netConn
 	}
 	return vc.Conn
 }
 
 func (vc *Conn) UpstreamReader() any {
-	if !vc.readProcess && vc.readLastCommand == commandPaddingDirect {
+	if !vc.readProcess.Load() && byte(vc.readLastCommand.Load()) == commandPaddingDirect {
 		return vc.netConn
 	}
 	return vc.Conn
 }
 
 func (vc *Conn) UpstreamWriter() any {
-	if vc.writeDirect {
+	if vc.writeDirect.Load() {
 		return vc.netConn
 	}
 	return vc.Conn
@@ -572,7 +631,7 @@ func (vc *Conn) ReaderPossiblyReplaceable() bool {
 }
 
 func (vc *Conn) ReaderReplaceable() bool {
-	return !vc.readProcess && vc.readRemainingBuffer == nil
+	return !vc.readProcess.Load() && vc.readRemainingBuffer == nil && vc.readPendingErr == nil
 }
 
 func (vc *Conn) WriterPossiblyReplaceable() bool {
@@ -580,7 +639,7 @@ func (vc *Conn) WriterPossiblyReplaceable() bool {
 }
 
 func (vc *Conn) WriterReplaceable() bool {
-	return !vc.writeFilterApplicationData
+	return !vc.writeFilterApplicationData.Load()
 }
 
 func (vc *Conn) Close() error {
@@ -591,7 +650,7 @@ func (vc *Conn) Close() error {
 	}
 	// Preserve outer TLS close_notify for commandPaddingEnd (TLS 1.2 / plain TCP);
 	// only bypass outer TLS on XTLS direct mode.
-	if vc.writeDirect || (!vc.readProcess && vc.readLastCommand == commandPaddingDirect) {
+	if vc.writeDirect.Load() || (!vc.readProcess.Load() && byte(vc.readLastCommand.Load()) == commandPaddingDirect) {
 		return vc.netConn.Close()
 	}
 	return vc.Conn.Close()

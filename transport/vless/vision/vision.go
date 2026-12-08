@@ -36,16 +36,17 @@ var tlsFieldOffsetCache sync.Map
 
 func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error) {
 	c := &Conn{
-		ExtendedReader:             N.NewExtendedReader(conn),
-		ExtendedWriter:             N.NewExtendedWriter(conn),
-		Conn:                       conn,
-		userUUID:                   userUUID,
-		packetsToFilter:            8,
-		readProcess:                true,
-		readFilterUUID:             true,
-		writeFilterApplicationData: true,
-		writeOnceUserUUID:          userUUID.Bytes(),
+		ExtendedReader:    N.NewExtendedReader(conn),
+		ExtendedWriter:    N.NewExtendedWriter(conn),
+		Conn:              conn,
+		userUUID:          userUUID,
+		writeOnceUserUUID: userUUID.Bytes(),
 	}
+	c.packetsToFilter.Store(8)
+	c.readProcess.Store(true)
+	c.readFilterUUID.Store(true)
+	c.writeFilterApplicationData.Store(true)
+	c.hasWriteOnceUUID.Store(len(userUUID) > 0)
 	var t reflect.Type
 	var p unsafe.Pointer
 	var upstream any = tlsConn
@@ -137,22 +138,22 @@ func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error)
 }
 
 func NewConnNoXTLS(conn net.Conn, userUUID uuid.UUID) *Conn {
-	return &Conn{
-		ExtendedReader:             N.NewExtendedReader(conn),
-		ExtendedWriter:             N.NewExtendedWriter(conn),
-		Conn:                       conn,
-		netConn:                    conn,
-		userUUID:                   userUUID,
-		packetsToFilter:            0,
-		isTLS:                      true,
-		isTLS12orAbove:             true,
-		disableXTLS:                true,
-		enableXTLS:                 false,
-		readProcess:                true,
-		readFilterUUID:             true,
-		writeFilterApplicationData: true,
-		writeOnceUserUUID:          userUUID.Bytes(),
+	c := &Conn{
+		ExtendedReader:    N.NewExtendedReader(conn),
+		ExtendedWriter:    N.NewExtendedWriter(conn),
+		Conn:              conn,
+		netConn:           conn,
+		userUUID:          userUUID,
+		writeOnceUserUUID: userUUID.Bytes(),
 	}
+	c.isTLS.Store(true)
+	c.isTLS12orAbove.Store(true)
+	c.disableXTLS.Store(true)
+	c.readProcess.Store(true)
+	c.readFilterUUID.Store(true)
+	c.writeFilterApplicationData.Store(true)
+	c.hasWriteOnceUUID.Store(len(userUUID) > 0)
+	return c
 }
 
 func checkTLSVersion(tlsConn net.Conn) error {

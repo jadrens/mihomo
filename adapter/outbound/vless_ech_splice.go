@@ -456,13 +456,13 @@ func disableVisionXTLS(conn net.Conn) {
 }
 
 func (v *Vless) dialStandardRealityFallback(ctx context.Context, metadata *C.Metadata, disableXTLS bool) (net.Conn, error) {
-	c, err := v.dialContext(ctx)
+	rawConn, err := v.dialContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
 	}
-	c, err = v.StreamConnContext(ctx, c, metadata)
+	c, err := v.StreamConnContext(ctx, rawConn, metadata)
 	if err != nil {
-		_ = c.Close()
+		_ = rawConn.Close()
 		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
 	}
 	if disableXTLS {
@@ -582,6 +582,7 @@ func newECHSpliceConn(
 		closeCancel: closeCancel,
 		closedCh:    make(chan struct{}),
 		initDone:    make(chan struct{}),
+		deadlineCh:  make(chan struct{}),
 	}
 }
 
@@ -856,22 +857,39 @@ func (c *echSpliceConn) activate(parsed *tlsC.ParsedECHClientHello, origCH, trai
 		_ = pool.Put(shPool)
 
 		if matched, shRecLen := tlsC.MatchInPlaceUpgradeTag(shCopy, sess.UpgradeTag); matched {
-			prefixed := tlsC.NewPrefixConn(rawConn, shCopy[shRecLen:])
-			tlsConn, upErr := tlsC.UpgradeClientInPlaceREALITY(prefixed, sess, shCopy[:shRecLen], echSpliceProbeTimeout)
+			tlsConn, upErr := tlsC.UpgradeClientInPlaceREALITY(rawConn, shCopy[shRecLen:], sess, shCopy[:shRecLen], echSpliceProbeTimeout)
 			if upErr != nil {
 				_ = rawConn.Close()
 				c.clearProbingConn()
+				c.mu.Lock()
+				wasClosed := c.closed
+				c.mu.Unlock()
+				if wasClosed {
+					c.finishInit(nil, echModeClosed, net.ErrClosed)
+					return net.ErrClosed
+				}
 				return c.fallbackToStandard(origAll, true)
 			}
 			visionConn := vision.NewConnNoXTLS(tlsConn, uuid.FromBytesOrNil(sess.VisionUUID[:]))
 			if len(trailing) > 0 {
-				if err := writeAllBytes(visionConn, trailing); err != nil {
+				_ = visionConn.SetWriteDeadline(time.Now().Add(echSpliceProbeTimeout))
+				err := writeAllBytes(visionConn, trailing)
+				_ = visionConn.SetWriteDeadline(time.Time{})
+				if err != nil {
 					_ = visionConn.Close()
 					c.clearProbingConn()
+					c.mu.Lock()
+					wasClosed := c.closed
+					c.mu.Unlock()
+					if wasClosed {
+						c.finishInit(nil, echModeClosed, net.ErrClosed)
+						return net.ErrClosed
+					}
 					c.finishInit(nil, echModeClosed, err)
 					return err
 				}
 			}
+			c.v.echCB.recordSuccess()
 			c.v.skipSplice.clear(c.targetKey)
 			c.finishInit(visionConn, echModeFallback, nil)
 			if log.Level() == log.DEBUG {
@@ -881,14 +899,31 @@ func (c *echSpliceConn) activate(parsed *tlsC.ParsedECHClientHello, origCH, trai
 		}
 
 		if len(trailing) > 0 {
-			if wErr := writeAllBytes(rawConn, trailing); wErr != nil {
+			_ = rawConn.SetWriteDeadline(time.Now().Add(echSpliceProbeTimeout))
+			wErr := writeAllBytes(rawConn, trailing)
+			_ = rawConn.SetWriteDeadline(time.Time{})
+			if wErr != nil {
 				_ = rawConn.Close()
 				c.clearProbingConn()
+				c.mu.Lock()
+				wasClosed := c.closed
+				c.mu.Unlock()
+				if wasClosed {
+					c.finishInit(nil, echModeClosed, net.ErrClosed)
+					return net.ErrClosed
+				}
 				return c.fallbackToStandard(origAll, false)
 			}
 		}
 		c.v.skipSplice.clear(c.targetKey)
 		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			_ = rawConn.Close()
+			c.clearProbingConn()
+			c.finishInit(nil, echModeClosed, net.ErrClosed)
+			return net.ErrClosed
+		}
 		c.pendingRead = shCopy
 		c.pendingOff = 0
 		c.postSH.splicedAt = time.Now()
@@ -976,6 +1011,9 @@ func (c *echSpliceConn) fallbackToStandard(buffered []byte, disableXTLS bool) er
 		}
 	}
 
+	if !wd.IsZero() {
+		_ = streamConn.SetWriteDeadline(time.Time{})
+	}
 	c.finishInit(streamConn, echModeFallback, nil)
 	return nil
 }
@@ -1105,7 +1143,6 @@ func (c *echSpliceConn) Read(b []byte) (int, error) {
 			stopTimers()
 		case <-rdC:
 			stopTimers()
-			return 0, os.ErrDeadlineExceeded
 		case <-serverFirstC:
 			stopTimers()
 			if err := c.triggerServerFirstFallback(); err != nil {
@@ -1152,37 +1189,43 @@ func (c *echSpliceConn) WriterReplaceable() bool {
 }
 
 func (c *echSpliceConn) CloseWrite() error {
-	c.mu.Lock()
-	closed := c.closed
-	mode := c.mode
-	active := c.active
-	hasFirstBuf := len(c.firstBuf) > 0
-	c.mu.Unlock()
-
-	if closed {
-		return net.ErrClosed
-	}
-	if mode == echModePending {
-		if !hasFirstBuf {
-			return c.Close()
-		}
-		if err := c.triggerServerFirstFallback(); err != nil {
-			return err
-		}
+	for {
 		c.mu.Lock()
-		active = c.active
-		mode = c.mode
+		closed := c.closed
+		mode := c.mode
+		active := c.active
+		initErr := c.initErr
+		hasFirstBuf := len(c.firstBuf) > 0
 		c.mu.Unlock()
-	}
-	if active == nil {
-		return nil
-	}
-	if mode == echModeSpliced {
+
+		if closed {
+			return net.ErrClosed
+		}
+		if mode == echModePending {
+			if !hasFirstBuf {
+				return c.Close()
+			}
+			if err := c.triggerServerFirstFallback(); err != nil {
+				return err
+			}
+			continue
+		}
+		if mode == echModeActivating {
+			select {
+			case <-c.initDone:
+				continue
+			case <-c.closedCh:
+				return net.ErrClosed
+			}
+		}
+		if active == nil {
+			return initErr
+		}
 		if wc, ok := singcommon.Cast[network.WriteCloser](active); ok {
 			return wc.CloseWrite()
 		}
+		return active.Close()
 	}
-	return active.Close()
 }
 
 func (c *echSpliceConn) ReadBuffer(buffer *buf.Buffer) error {

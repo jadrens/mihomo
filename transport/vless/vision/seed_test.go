@@ -112,10 +112,10 @@ func TestVisionSeedPaddingUsesRearHeadroom(t *testing.T) {
 func TestVisionSeedPaddingBoundsAndFallback(t *testing.T) {
 	outer, raw := new(visionTestConn), new(visionTestConn)
 	vc := newTestVisionConn(outer, raw)
-	vc.isTLS = false
-	vc.isTLS12orAbove = false
-	vc.enableXTLS = false
-	vc.packetsToFilter = 8
+	vc.isTLS.Store(false)
+	vc.isTLS12orAbove.Store(false)
+	vc.enableXTLS.Store(false)
+	vc.packetsToFilter.Store(8)
 	vc.SetVisionSeed(&SeedConfig{
 		RegularMin: 4,
 		RegularMax: 8,
@@ -225,11 +225,12 @@ func TestVisionSeedWriterSchedulesOnlyPrefix(t *testing.T) {
 	raw := new(visionTestConn)
 	vc := newTestVisionConn(outer, raw)
 	vc.writeOnceUserUUID = make([]byte, 16)
+	vc.hasWriteOnceUUID.Store(true)
 	vc.ExtendedWriter = N.NewExtendedWriter(outer)
-	vc.isTLS = false
-	vc.isTLS12orAbove = false
-	vc.enableXTLS = false
-	vc.packetsToFilter = 8
+	vc.isTLS.Store(false)
+	vc.isTLS12orAbove.Store(false)
+	vc.enableXTLS.Store(false)
+	vc.packetsToFilter.Store(8)
 	vc.SetVisionSeed(&SeedConfig{
 		RegularMin: 2,
 		RegularMax: 2,
@@ -343,6 +344,7 @@ func TestVisionSchemePrefaceSplitAndDirect(t *testing.T) {
 	raw := new(visionTestConn)
 	vc := newTestVisionConn(outer, raw)
 	vc.writeOnceUserUUID = make([]byte, 16)
+	vc.hasWriteOnceUUID.Store(true)
 	vc.ExtendedWriter = N.NewExtendedWriter(outer)
 	vc.SetVisionSeed(&SeedConfig{
 		Scheme: []string{
@@ -375,9 +377,9 @@ func TestVisionSchemePrefaceSplitAndDirect(t *testing.T) {
 	}
 
 	// Simulate TLS 1.3 handshake complete before write 2
-	vc.isTLS = true
-	vc.isTLS12orAbove = true
-	vc.enableXTLS = true
+	vc.isTLS.Store(true)
+	vc.isTLS12orAbove.Store(true)
+	vc.enableXTLS.Store(true)
 	appRec := testTLSRecord(23, 40)
 	tailRec := testTLSRecord(23, 25)
 	// Manually write combined records so first ends at record boundary and tail goes raw.

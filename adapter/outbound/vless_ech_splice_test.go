@@ -914,4 +914,78 @@ func TestMihomoVisionNewConnNoXTLS(t *testing.T) {
 	if err := <-writeDone; err != nil {
 		t.Fatalf("Vision pipe write: %v", err)
 	}
+
+	// Reject commandPaddingDirect (0x02) when NewConnNoXTLS is used.
+	d1, d2 := net.Pipe()
+	defer d1.Close()
+	defer d2.Close()
+	vcDir := vision.NewConnNoXTLS(d1, uid)
+	dirFrame := append([]byte(nil), uid.Bytes()...)
+	dirFrame = append(dirFrame, 0x02, 0, 0, 0, 0)
+	go func() { _, _ = d2.Write(dirFrame) }()
+	if _, dErr := vcDir.Read(make([]byte, 16)); dErr == nil {
+		t.Fatal("expected NewConnNoXTLS to reject commandPaddingDirect")
+	}
+
+	// Unwrap padding (CommandPaddingEnd) on TLS 1.0, coalesced CCS+AppData, and non-TLS writes.
+	for _, sample := range [][]byte{
+		{0x17, 0x03, 0x01, 0x00, 0x05, 1, 2, 3, 4, 5},
+		{0x14, 0x03, 0x03, 0x00, 0x01, 0x01, 0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5},
+		[]byte("HTTP/1.1 400 Bad Request\r\n\r\n"),
+	} {
+		p1, p2 := net.Pipe()
+		vcW := vision.NewConnNoXTLS(p1, uid)
+		go func() { _, _ = io.Copy(io.Discard, p2) }()
+		if _, wErr := vcW.Write(sample); wErr != nil {
+			t.Fatalf("Write sample: %v", wErr)
+		}
+		if !vcW.WriterReplaceable() {
+			t.Fatalf("expected WriterReplaceable() true after sample %x", sample[:minInt6(len(sample), 8)])
+		}
+		_ = p1.Close()
+		_ = p2.Close()
+	}
+
+	// Half-close (CloseWrite) on in-place upgraded fallback MUST call WriteCloser.CloseWrite(), NOT active.Close().
+	v, _ := newTestVlessWithECH(t, "127.0.0.1:12345", "closewrite-secret")
+	hc1, hc2 := net.Pipe()
+	defer hc2.Close()
+	cwActive := &testCloseWriteConn{Conn: hc1}
+	scInPlace := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "cw-inplace.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
+	scInPlace.finishInit(cwActive, echModeFallback, nil)
+	if err := scInPlace.CloseWrite(); err != nil {
+		t.Fatalf("echSpliceConn CloseWrite on upgraded fallback failed: %v", err)
+	}
+	if !cwActive.cwCalled {
+		t.Fatal("expected echSpliceConn.CloseWrite to propagate CloseWrite() instead of hard closing")
+	}
+
+	// First SetReadDeadline() call on echSpliceConn MUST unblock Read() immediately.
+	scDL := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "dl.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
+	scDL.mu.Lock()
+	scDL.mode = echModeActivating // avoid triggering server-first fallback timer
+	scDL.mu.Unlock()
+	rDone := make(chan error, 1)
+	go func() {
+		_, rErr := scDL.Read(make([]byte, 8))
+		rDone <- rErr
+	}()
+	time.Sleep(20 * time.Millisecond)
+	_ = scDL.SetReadDeadline(time.Unix(1, 0))
+	select {
+	case rErr := <-rDone:
+		if rErr == nil {
+			t.Fatal("expected deadline error")
+		}
+	case <-time.After(400 * time.Millisecond):
+		t.Fatal("Read() ignored first SetReadDeadline() call")
+	}
+	_ = scDL.Close()
+}
+
+func minInt6(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

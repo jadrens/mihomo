@@ -259,7 +259,7 @@ func randomBetween(minimum, maximum uint32) uint32 {
 func (vc *Conn) applyPadding(buffer *buf.Buffer, command byte, longPadding bool) bool {
 	seed := vc.seed
 	if seed == nil || seed.remaining == 0 {
-		ApplyPadding(buffer, command, &vc.writeOnceUserUUID, longPadding)
+		vc.applyPaddingDefault(buffer, command, longPadding)
 		return false
 	}
 
@@ -283,7 +283,7 @@ func (vc *Conn) applyPadding(buffer *buf.Buffer, command byte, longPadding bool)
 	}
 
 	seed.remaining--
-	writeVisionFrame(buffer, command, &vc.writeOnceUserUUID, contentLen, paddingLen)
+	vc.writeFrame(buffer, command, contentLen, paddingLen)
 	return true
 }
 

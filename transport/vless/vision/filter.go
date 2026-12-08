@@ -28,17 +28,23 @@ const (
 )
 
 func (vc *Conn) FilterTLS(buffer []byte) (index int) {
-	if vc.packetsToFilter <= 0 {
+	if vc.packetsToFilter.Load() <= 0 {
+		return 0
+	}
+	vc.filterMu.Lock()
+	defer vc.filterMu.Unlock()
+
+	if vc.packetsToFilter.Load() <= 0 {
 		return 0
 	}
 	lenP := len(buffer)
-	vc.packetsToFilter--
+	vc.packetsToFilter.Add(-1)
 	if lenP > 5 && buffer[0] == 22 && buffer[1] == 3 && buffer[2] == 3 {
-		vc.isTLS = true
+		vc.isTLS.Store(true)
 		if buffer[5] == tlsHandshakeTypeServerHello {
 			//log.Debugln("isTLS12orAbove")
 			vc.remainingServerHello = binary.BigEndian.Uint16(buffer[3:5]) + 5
-			vc.isTLS12orAbove = true
+			vc.isTLS12orAbove.Store(true)
 			if lenP >= 79 && vc.remainingServerHello >= 79 {
 				sessionIDLen := int(buffer[43])
 				cipherOffset := 43 + sessionIDLen + 1
@@ -49,11 +55,11 @@ func (vc *Conn) FilterTLS(buffer []byte) (index int) {
 		}
 	} else if lenP > 5 && buffer[0] == 0x16 && buffer[1] == 0x03 {
 		if buffer[5] == tlsHandshakeTypeClientHello {
-			vc.isTLS = true
+			vc.isTLS.Store(true)
 		}
 	} else if index = bytes.Index(buffer, tlsClientHandshakeStart); index != -1 {
 		if lenP > index+5 && buffer[index+5] == tlsHandshakeTypeClientHello {
-			vc.isTLS = true
+			vc.isTLS.Store(true)
 		}
 	}
 
@@ -73,26 +79,26 @@ func (vc *Conn) FilterTLS(buffer []byte) (index int) {
 		if bytes.Contains(buffer[i:end], tls13SupportedVersions) {
 			// TLS 1.3 Client Hello
 			cs, ok := tls13CipherSuiteMap[vc.cipher]
-			if ok && cs != "TLS_AES_128_CCM_8_SHA256" && !vc.disableXTLS {
-				vc.enableXTLS = true
+			if ok && cs != "TLS_AES_128_CCM_8_SHA256" && !vc.disableXTLS.Load() {
+				vc.enableXTLS.Store(true)
 			}
 			if log.Level() == log.DEBUG {
 				log.Debugln("XTLS Vision found TLS 1.3, packetLength=%d， CipherSuite=%s", lenP, cs)
 			}
-			vc.packetsToFilter = 0
+			vc.packetsToFilter.Store(0)
 			return
 		} else if vc.remainingServerHello <= 0 {
 			if log.Level() == log.DEBUG {
 				log.Debugln("XTLS Vision found TLS 1.2, packetLength=%d", lenP)
 			}
-			vc.packetsToFilter = 0
+			vc.packetsToFilter.Store(0)
 			return
 		}
 		if log.Level() == log.DEBUG {
 			log.Debugln("XTLS Vision found inconclusive server hello, packetLength=%d, remainingServerHelloBytes=%d", lenP, vc.remainingServerHello)
 		}
 	}
-	if vc.packetsToFilter <= 0 && log.Level() == log.DEBUG {
+	if vc.packetsToFilter.Load() <= 0 && log.Level() == log.DEBUG {
 		log.Debugln("XTLS Vision stop filtering")
 	}
 	return

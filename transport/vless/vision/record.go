@@ -10,6 +10,7 @@ type tlsRecordBoundary struct {
 	header      [5]byte
 	headerBytes int
 	remaining   int
+	sawAppData  bool
 	invalid     bool
 }
 
@@ -35,6 +36,9 @@ func (r *tlsRecordBoundary) consume(data []byte, allowDirect *bool) int {
 				r.invalid = true
 				log.Debugln("XTLS Vision invalid inner TLS record header")
 				return 0
+			}
+			if r.header[0] == tlsApplicationDataStart[0] && r.header[1] == 3 && r.header[2] >= 1 && r.header[2] <= 3 {
+				r.sawAppData = true
 			}
 		}
 		n := r.remaining

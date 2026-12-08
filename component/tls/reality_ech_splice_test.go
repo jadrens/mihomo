@@ -10,6 +10,7 @@ import (
 	"crypto/sha512"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -294,7 +295,10 @@ func TestMihomoInPlaceREALITYUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	salt := DeriveECHSpliceSalt("mihomo-in-place-secret")
-	rawCH := buildTestECHClientHello("tls12.example.com", true)
+	rawCH := buildTestECHClientHello("tls12.example.com", true, echTLSExtension{
+		typ:  echExtKeyShare,
+		data: append([]byte{0, 36, 0, 0x1d, 0, 32}, make([]byte, 32)...),
+	})
 	ch, err := parseECHClientHello(rawCH)
 	if err != nil {
 		t.Fatal(err)
@@ -306,6 +310,10 @@ func TestMihomoInPlaceREALITYUpgrade(t *testing.T) {
 	}
 	if len(sess.MaskedCH) < 40 {
 		t.Fatal("expected valid masked ClientHello")
+	}
+	_, srvAuthKey, _, err := DeriveInPlaceUpgradeMaterial(sess.SharedECH, salt[:], sess.MaskedCH[5:])
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	// Simulate Xray server responding to MaskedCH with in-place upgraded ServerHello + flight.
@@ -373,7 +381,7 @@ func TestMihomoInPlaceREALITYUpgrade(t *testing.T) {
 		_, edPriv, _ := ed25519.GenerateKey(rand.Reader)
 		tmpl := x509.Certificate{SerialNumber: &big.Int{}}
 		certDER, _ := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, edPriv.Public().(ed25519.PublicKey), edPriv)
-		mac := hmac.New(sha512.New, sess.AuthKey[:])
+		mac := hmac.New(sha512.New, srvAuthKey[:])
 		mac.Write(edPriv.Public().(ed25519.PublicKey))
 		copy(certDER[len(certDER)-64:], mac.Sum(nil))
 		certListLen := 3 + len(certDER) + 2
@@ -388,7 +396,8 @@ func TestMihomoInPlaceREALITYUpgrade(t *testing.T) {
 		th.Write(eeHS)
 		th.Write(certHS)
 		certVerifyTranscript := th.Sum(nil)
-		sig, _ := edPriv.Sign(rand.Reader, buildCertVerifyInput(certVerifyTranscript), crypto.Hash(0))
+		var cvMsgBuf [162]byte
+		sig, _ := edPriv.Sign(rand.Reader, buildCertVerifyInput(&cvMsgBuf, certVerifyTranscript), crypto.Hash(0))
 		cvHS := make([]byte, 4+4+len(sig))
 		cvHS[0] = tlsHSTypeCertificateVerify
 		cvHS[3] = byte(4 + len(sig))
@@ -416,12 +425,11 @@ func TestMihomoInPlaceREALITYUpgrade(t *testing.T) {
 		copy(shRec[5:], shHS)
 		flight = append(flight, shRec...)
 		flight = append(flight, 0x14, 0x03, 0x03, 0x00, 0x01, 0x01)
-		flight = append(flight, srvHS.sealRecord(tlsRecHandshake, eeHS, 0)...)
-		flight = append(flight, srvHS.sealRecord(tlsRecHandshake, certHS, 200)...)
-		flight = append(flight, srvHS.sealRecord(tlsRecHandshake, cvHS, 0)...)
-		flight = append(flight, srvHS.sealRecord(tlsRecHandshake, sfHS, 0)...)
+		// Coalesce {EE, Cert, CV, Finished} into ONE encrypted handshake record!
+		hsFlight := append(append(append(append([]byte(nil), eeHS...), certHS...), cvHS...), sfHS...)
+		flight, _ = srvHS.sealRecordInto(flight, tlsRecHandshake, hsFlight, 200)
 		// 0.5-RTT payload right behind ServerFinished!
-		flight = append(flight, srvApp.sealRecord(tlsRecAppData, []byte("0.5rtt-hi"), 0)...)
+		flight, _ = srvApp.sealRecordInto(flight, tlsRecAppData, []byte("0.5rtt-hi"), 0)
 		if err := writeAllBytes(conn, flight); err != nil {
 			srvErrCh <- err
 			return
@@ -484,8 +492,7 @@ func TestMihomoInPlaceREALITYUpgrade(t *testing.T) {
 	if !matched {
 		t.Fatal("expected MatchInPlaceUpgradeTag=true")
 	}
-	prefixed := NewPrefixConn(cliRaw, shBuf[shRecLen:total])
-	cliTLS, err := UpgradeClientInPlaceREALITY(prefixed, sess, shBuf[:shRecLen], 3*time.Second)
+	cliTLS, err := UpgradeClientInPlaceREALITY(cliRaw, shBuf[shRecLen:total], sess, shBuf[:shRecLen], 3*time.Second)
 	if err != nil {
 		t.Fatalf("UpgradeClientInPlaceREALITY: %v", err)
 	}
@@ -502,5 +509,172 @@ func TestMihomoInPlaceREALITYUpgrade(t *testing.T) {
 	}
 	if sErr := <-srvErrCh; sErr != nil {
 		t.Fatalf("server error: %v", sErr)
+	}
+}
+
+func TestMihomoInPlaceHardening(t *testing.T) {
+	// Test timeout resume, plaintext Alert rejection, and non-deadlocking Close on InPlaceTLS13Conn.
+	suite, _ := getTLS13Suite(tlsCipherAES128GCM)
+	sKey := make([]byte, 32)
+	cKey := make([]byte, 32)
+	_, _ = rand.Read(sKey)
+	_, _ = rand.Read(cKey)
+
+	newPair := func(t *testing.T) (*InPlaceTLS13Conn, *InPlaceTLS13Conn, net.Conn) {
+		ln, lErr := net.Listen("tcp", "127.0.0.1:0")
+		if lErr != nil {
+			t.Fatal(lErr)
+		}
+		defer ln.Close()
+		cRaw, dErr := net.Dial("tcp", ln.Addr().String())
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		sRaw, aErr := ln.Accept()
+		if aErr != nil {
+			_ = cRaw.Close()
+			t.Fatal(aErr)
+		}
+		cRead, _ := newTLS13TrafficState(suite, sKey)
+		cWrite, _ := newTLS13TrafficState(suite, cKey)
+		sRead, _ := newTLS13TrafficState(suite, cKey)
+		sWrite, _ := newTLS13TrafficState(suite, sKey)
+		cli := &InPlaceTLS13Conn{raw: cRaw, cipher: tlsCipherAES128GCM, readState: cRead, writeState: cWrite}
+		srv := &InPlaceTLS13Conn{raw: sRaw, cipher: tlsCipherAES128GCM, readState: sRead, writeState: sWrite}
+		return cli, srv, sRaw
+	}
+
+	// 1. Mid-record read timeout resumes cleanly without desync.
+	cli1, srv1, sRaw1 := newPair(t)
+	defer cli1.Close()
+	defer srv1.Close()
+	encRec, err := srv1.writeState.sealRecordInto(nil, tlsRecAppData, []byte("split-resume-ok"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = sRaw1.Write(encRec[:7])
+	_ = cli1.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
+	out := make([]byte, 64)
+	if _, rErr := cli1.Read(out); rErr == nil {
+		t.Fatal("expected read timeout mid-record")
+	}
+	_, _ = sRaw1.Write(encRec[7:])
+	_ = cli1.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, rErr := cli1.Read(out)
+	if rErr != nil || string(out[:n]) != "split-resume-ok" {
+		t.Fatalf("mid-record timeout resume failed: %q err=%v", string(out[:n]), rErr)
+	}
+
+	// 2. Post-handshake unauthenticated plaintext Alert & CCS rejected cleanly (not io.EOF).
+	cli2, srv2, sRaw2 := newPair(t)
+	defer cli2.Close()
+	defer srv2.Close()
+	_, _ = sRaw2.Write([]byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00})
+	if _, rErr := cli2.Read(out); rErr == nil || rErr == io.EOF {
+		t.Fatalf("expected non-EOF error on plaintext alert, got %v", rErr)
+	}
+
+	// 3. Close() while writer is blocked must not deadlock.
+	cli3, srv3, _ := newPair(t)
+	defer srv3.Close()
+	wDone := make(chan error, 1)
+	go func() {
+		chunk := make([]byte, 256*1024)
+		for {
+			if _, wErr := cli3.Write(chunk); wErr != nil {
+				wDone <- wErr
+				return
+			}
+		}
+	}()
+	time.Sleep(30 * time.Millisecond)
+	start := time.Now()
+	_ = cli3.Close()
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("Close() deadlocked against active writer (%v)", time.Since(start))
+	}
+	<-wDone
+}
+
+type stubFailWriteConn struct {
+	net.Conn
+	writeErr error
+	reads    [][]byte
+}
+
+func (c *stubFailWriteConn) Write(p []byte) (int, error) {
+	if c.writeErr != nil {
+		return 0, c.writeErr
+	}
+	return len(p), nil
+}
+
+func (c *stubFailWriteConn) Read(p []byte) (int, error) {
+	if len(c.reads) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, c.reads[0])
+	c.reads = c.reads[1:]
+	return n, nil
+}
+
+func (c *stubFailWriteConn) Close() error                       { return nil }
+func (c *stubFailWriteConn) LocalAddr() net.Addr                { return &net.TCPAddr{} }
+func (c *stubFailWriteConn) RemoteAddr() net.Addr               { return &net.TCPAddr{} }
+func (c *stubFailWriteConn) SetDeadline(time.Time) error      { return nil }
+func (c *stubFailWriteConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *stubFailWriteConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestMihomoInPlaceRound2Regressions(t *testing.T) {
+	suite, _ := getTLS13Suite(tlsCipherAES128GCM)
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	wState, _ := newTLS13TrafficState(suite, key)
+	rState, _ := newTLS13TrafficState(suite, key)
+
+	// 1. Write() returns (0, err) on write failure before flushing.
+	wantErr := errors.New("write failure")
+	c1 := &InPlaceTLS13Conn{
+		raw:        &stubFailWriteConn{writeErr: wantErr},
+		cipher:     tlsCipherAES128GCM,
+		readState:  rState,
+		writeState: wState,
+	}
+	n, err := c1.Write([]byte("payload"))
+	if n != 0 || !errors.Is(err, wantErr) {
+		t.Fatalf("Write returned n=%d err=%v, want n=0 err=%v", n, err, wantErr)
+	}
+
+	// 2. Mid-record EOF returns io.ErrUnexpectedEOF.
+	c2 := &InPlaceTLS13Conn{
+		raw:        &stubFailWriteConn{reads: [][]byte{{0x17, 0x03, 0x03, 0x00, 0x20, 0x01, 0x02}}},
+		cipher:     tlsCipherAES128GCM,
+		readState:  rState,
+		writeState: wState,
+	}
+	if _, rErr := c2.Read(make([]byte, 32)); !errors.Is(rErr, io.ErrUnexpectedEOF) {
+		t.Fatalf("Read truncated record returned %v, want io.ErrUnexpectedEOF", rErr)
+	}
+
+	// 3. Contended Close() still rejects subsequent Write() with net.ErrClosed.
+	c3 := &InPlaceTLS13Conn{
+		raw:        &stubFailWriteConn{},
+		cipher:     tlsCipherAES128GCM,
+		readState:  rState,
+		writeState: wState,
+	}
+	c3.writeMu.Lock()
+	_ = c3.Close()
+	c3.writeMu.Unlock()
+	if _, wErr := c3.Write([]byte("after close")); !errors.Is(wErr, net.ErrClosed) {
+		t.Fatalf("Write after contended Close returned %v, want net.ErrClosed", wErr)
+	}
+
+	// 4. MaskECHClientHelloSession validates 32-byte salt upfront.
+	priv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	ch, _ := parseECHClientHello(buildTestECHClientHello("www.example.com", true))
+	tgt := ECHSpliceTarget{AddrType: ECHAtypDomain, Domain: "www.example.com", Port: 443}
+	if _, err := MaskECHClientHelloSession(ch, priv.PublicKey(), []byte("short-salt"), "cover.example.com", tgt, time.Now()); err == nil {
+		t.Fatal("expected MaskECHClientHelloSession to reject non-32-byte salt")
 	}
 }

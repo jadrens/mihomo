@@ -45,6 +45,7 @@ const (
 	echExtPreSharedKey      = 0x0029
 	echExtEarlyData         = 0x002a
 	echExtSupportedVersions = 0x002b
+	echExtKeyShare          = 0x0033
 	echExtEncryptedCH       = 0xfe0d
 )
 
@@ -140,6 +141,7 @@ type ParsedECHClientHello struct {
 	sni             string
 	sniExtIdx       int
 	echExtIdx       int
+	keyShareData    []byte
 	offersTLS13     bool
 	hasPreSharedKey bool
 	hasEarlyData    bool
@@ -269,6 +271,8 @@ func parseECHClientHello(record []byte) (*ParsedECHClientHello, error) {
 			if parseECHSupportedVersionsTLS13(data) {
 				ch.offersTLS13 = true
 			}
+		case echExtKeyShare:
+			ch.keyShareData = data
 		case echExtPreSharedKey:
 			ch.hasPreSharedKey = true
 		case echExtEarlyData:
@@ -581,10 +585,45 @@ func MaskECHClientHelloParsed(chIn *ParsedECHClientHello, serverPub *ecdh.Public
 	return sess.MaskedCH, nil
 }
 
+func clientOffersCompatibleInPlaceParams(ch *ParsedECHClientHello) bool {
+	if ch == nil || len(ch.keyShareData) < 2 {
+		return false
+	}
+	hasSuite := false
+	for i := 0; i+1 < len(ch.cipherSuites); i += 2 {
+		id := binary.BigEndian.Uint16(ch.cipherSuites[i : i+2])
+		if id == tlsCipherAES128GCM || id == tlsCipherAES256GCM || id == tlsCipherChaCha20Poly1305 {
+			hasSuite = true
+			break
+		}
+	}
+	if !hasSuite {
+		return false
+	}
+	listLen := int(binary.BigEndian.Uint16(ch.keyShareData[0:2]))
+	if 2+listLen != len(ch.keyShareData) {
+		return false
+	}
+	pos := 2
+	for pos+4 <= len(ch.keyShareData) {
+		grp := binary.BigEndian.Uint16(ch.keyShareData[pos : pos+2])
+		kLen := int(binary.BigEndian.Uint16(ch.keyShareData[pos+2 : pos+4]))
+		pos += 4
+		if pos+kLen > len(ch.keyShareData) {
+			break
+		}
+		if grp == tlsGroupX25519 || grp == tlsGroupX25519MLKEM768 {
+			return true
+		}
+		pos += kLen
+	}
+	return false
+}
+
 // MaskECHClientHelloSession masks a pre-parsed ClientHello and retains ephemeral keys and derived
 // authentication/Vision material for 0-RTT in-place REALITY upgrade on TLS 1.2 or HRR targets.
 func MaskECHClientHelloSession(chIn *ParsedECHClientHello, serverPub *ecdh.PublicKey, salt []byte, coverSNI string, target ECHSpliceTarget, now time.Time) (*ECHMaskSession, error) {
-	if chIn == nil || serverPub == nil || len(salt) == 0 {
+	if chIn == nil || serverPub == nil || serverPub.Curve() != ecdh.X25519() || len(salt) != 32 {
 		return nil, errors.New("invalid ECH-Splice mask parameters")
 	}
 	if err := validateCoverSNI(coverSNI); err != nil {
@@ -661,7 +700,9 @@ func MaskECHClientHelloSession(chIn *ParsedECHClientHello, serverPub *ecdh.Publi
 			copy(ext, pt)
 			pt = ext[:oldLen+padLen]
 		}
-		pt[oldLen] = echCapInPlaceReality
+		if clientOffersCompatibleInPlaceParams(ch) {
+			pt[oldLen] = echCapInPlaceReality
+		}
 	}
 	binary.BigEndian.PutUint16(u16[:], uint16(padLen))
 	pt = append(pt, u16[:]...)
@@ -720,7 +761,7 @@ func MaskECHClientHelloSession(chIn *ParsedECHClientHello, serverPub *ecdh.Publi
 	if err != nil {
 		return nil, err
 	}
-	var aadStack [1024]byte
+	var aadStack [2048]byte
 	aad, err := buildECHOuterAADInto(aadStack[:], outer, echDataOffset, targetCTLen)
 	if err != nil {
 		return nil, err
@@ -731,7 +772,7 @@ func MaskECHClientHelloSession(chIn *ParsedECHClientHello, serverPub *ecdh.Publi
 		return nil, errors.New("unexpected sealed ciphertext length")
 	}
 
-	upgradeTag, authKey, visionUUID, err := DeriveInPlaceUpgradeMaterial(shared, salt, outer[5:])
+	prk, chHash, upgradeTag, err := DeriveInPlaceUpgradeTag(shared, salt, outer[5:])
 	if err != nil {
 		return nil, err
 	}
@@ -739,9 +780,9 @@ func MaskECHClientHelloSession(chIn *ParsedECHClientHello, serverPub *ecdh.Publi
 		MaskedCH:   outer,
 		EphPriv:    ephPriv,
 		SharedECH:  shared,
+		PRK:        prk,
+		CHHash:     chHash,
 		UpgradeTag: upgradeTag,
-		AuthKey:    authKey,
-		VisionUUID: visionUUID,
 	}
 	copy(sess.Salt[:], salt)
 	return sess, nil
