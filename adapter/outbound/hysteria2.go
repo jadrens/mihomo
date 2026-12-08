@@ -62,6 +62,7 @@ type Hysteria2Option struct {
 	BBRProfile        string     `proxy:"bbr-profile,omitempty"`
 	UdpMTU            int        `proxy:"udp-mtu,omitempty"`
 	HandshakeTimeout  int        `proxy:"handshake-timeout,omitempty"`
+	EnableZeroRTT     bool       `proxy:"enable-zero-rtt,omitempty"`
 
 	RealmOpts Hysteria2RealmOption `proxy:"realm-opts,omitempty"`
 
@@ -182,6 +183,10 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		return nil, err
 	}
 
+	if option.EnableZeroRTT {
+		tlsConfig.ClientSessionCache = tls.NewLRUClientSessionCache(0)
+	}
+
 	if option.ALPN != nil { // structure's Decode will ensure value not nil when input has value even it was set an empty array
 		tlsConfig.NextProtos = option.ALPN
 	}
@@ -232,6 +237,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			common.SetCongestionController(quicConn, "bbr", option.CWND, option.BBRProfile)
 		},
 		HandshakeTimeout: time.Duration(option.HandshakeTimeout) * time.Second,
+		EnableZeroRTT:    option.EnableZeroRTT,
 	}
 
 	var serverPorts []uint16
