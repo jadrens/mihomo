@@ -574,6 +574,16 @@ func MaskECHClientHello(orig []byte, serverPub *ecdh.PublicKey, secret, coverSNI
 // MaskECHClientHelloParsed serializes a masked outer ClientHello from an already-parsed ClientHello
 // using a precomputed secret salt.
 func MaskECHClientHelloParsed(chIn *ParsedECHClientHello, serverPub *ecdh.PublicKey, salt []byte, coverSNI string, target ECHSpliceTarget, now time.Time) ([]byte, error) {
+	sess, err := MaskECHClientHelloSession(chIn, serverPub, salt, coverSNI, target, now)
+	if err != nil {
+		return nil, err
+	}
+	return sess.MaskedCH, nil
+}
+
+// MaskECHClientHelloSession masks a pre-parsed ClientHello and retains ephemeral keys and derived
+// authentication/Vision material for 0-RTT in-place REALITY upgrade on TLS 1.2 or HRR targets.
+func MaskECHClientHelloSession(chIn *ParsedECHClientHello, serverPub *ecdh.PublicKey, salt []byte, coverSNI string, target ECHSpliceTarget, now time.Time) (*ECHMaskSession, error) {
 	if chIn == nil || serverPub == nil || len(salt) == 0 {
 		return nil, errors.New("invalid ECH-Splice mask parameters")
 	}
@@ -635,7 +645,8 @@ func MaskECHClientHelloParsed(chIn *ParsedECHClientHello, serverPub *ecdh.Public
 	pt = append(pt, u16[:]...)
 	pt = append(pt, origECH...)
 
-	targetCTLen := computeRFC9849CTLen(len(pt) + 2)
+	// Reserve at least 1 byte of padding for echCapInPlaceReality capability advertisement.
+	targetCTLen := computeRFC9849CTLen(len(pt) + 1 + 2)
 	padLen := (targetCTLen - 16) - (len(pt) + 2)
 	if padLen > 0 {
 		oldLen := len(pt)
@@ -650,6 +661,7 @@ func MaskECHClientHelloParsed(chIn *ParsedECHClientHello, serverPub *ecdh.Public
 			copy(ext, pt)
 			pt = ext[:oldLen+padLen]
 		}
+		pt[oldLen] = echCapInPlaceReality
 	}
 	binary.BigEndian.PutUint16(u16[:], uint16(padLen))
 	pt = append(pt, u16[:]...)
@@ -718,7 +730,21 @@ func MaskECHClientHelloParsed(chIn *ParsedECHClientHello, serverPub *ecdh.Public
 	if len(ct) != targetCTLen {
 		return nil, errors.New("unexpected sealed ciphertext length")
 	}
-	return outer, nil
+
+	upgradeTag, authKey, visionUUID, err := DeriveInPlaceUpgradeMaterial(shared, salt, outer[5:])
+	if err != nil {
+		return nil, err
+	}
+	sess := &ECHMaskSession{
+		MaskedCH:   outer,
+		EphPriv:    ephPriv,
+		SharedECH:  shared,
+		UpgradeTag: upgradeTag,
+		AuthKey:    authKey,
+		VisionUUID: visionUUID,
+	}
+	copy(sess.Salt[:], salt)
+	return sess, nil
 }
 
 type ServerHelloKind uint8

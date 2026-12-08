@@ -2,9 +2,18 @@ package tls
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha512"
+	"crypto/x509"
 	"encoding/binary"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -276,5 +285,222 @@ func BenchmarkMihomoMaskECHClientHello(b *testing.B) {
 		if _, err := MaskECHClientHelloParsed(ch, serverPub, salt[:], "cover.example.com", target, now); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestMihomoInPlaceREALITYUpgrade(t *testing.T) {
+	srvStaticPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	salt := DeriveECHSpliceSalt("mihomo-in-place-secret")
+	rawCH := buildTestECHClientHello("tls12.example.com", true)
+	ch, err := parseECHClientHello(rawCH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := ECHSpliceTarget{AddrType: ECHAtypDomain, Domain: "tls12.example.com", Port: 443}
+	sess, err := MaskECHClientHelloSession(ch, srvStaticPriv.PublicKey(), salt[:], "cover.example.com", target, time.Now())
+	if err != nil {
+		t.Fatalf("MaskECHClientHelloSession: %v", err)
+	}
+	if len(sess.MaskedCH) < 40 {
+		t.Fatal("expected valid masked ClientHello")
+	}
+
+	// Simulate Xray server responding to MaskedCH with in-place upgraded ServerHello + flight.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	srvErrCh := make(chan error, 1)
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			srvErrCh <- aErr
+			return
+		}
+		defer conn.Close()
+
+		srvEphPriv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+		sharedEB, _ := srvEphPriv.ECDH(sess.EphPriv.PublicKey())
+		suite, _ := getTLS13Suite(tlsCipherChaCha20Poly1305)
+		chHS := sess.MaskedCH[5:]
+		overrideSecret, oErr := deriveInPlaceOverrideSecret(sharedEB, sess.SharedECH, salt[:], chHS, suite.hashLen)
+		if oErr != nil {
+			srvErrCh <- oErr
+			return
+		}
+
+		// Build ServerHello with upgradeTag in Random[0:16].
+		var rnd [32]byte
+		copy(rnd[:16], sess.UpgradeTag[:])
+		var shBody bytes.Buffer
+		shBody.Write([]byte{0x03, 0x03})
+		shBody.Write(rnd[:])
+		shBody.WriteByte(byte(len(ch.sessionID)))
+		shBody.Write(ch.sessionID)
+		shBody.Write([]byte{0x13, 0x03, 0x00}) // TLS_CHACHA20_POLY1305_SHA256
+		ksData := make([]byte, mlkem768CiphertextBytes+32)
+		_, _ = rand.Read(ksData[:mlkem768CiphertextBytes])
+		copy(ksData[mlkem768CiphertextBytes:], srvEphPriv.PublicKey().Bytes())
+		var exts bytes.Buffer
+		exts.Write([]byte{0x00, 0x2b, 0x00, 0x02, 0x03, 0x04})
+		var ksHdr [8]byte
+		binary.BigEndian.PutUint16(ksHdr[0:2], tlsExtKeyShare)
+		binary.BigEndian.PutUint16(ksHdr[2:4], uint16(4+len(ksData)))
+		binary.BigEndian.PutUint16(ksHdr[4:6], tlsGroupX25519MLKEM768)
+		binary.BigEndian.PutUint16(ksHdr[6:8], uint16(len(ksData)))
+		exts.Write(ksHdr[:])
+		exts.Write(ksData)
+		var extLen [2]byte
+		binary.BigEndian.PutUint16(extLen[:], uint16(exts.Len()))
+		shBody.Write(extLen[:])
+		shBody.Write(exts.Bytes())
+		shHS := make([]byte, 4+shBody.Len())
+		shHS[0] = tlsHSTypeServerHello
+		shHS[1], shHS[2], shHS[3] = byte(shBody.Len()>>16), byte(shBody.Len()>>8), byte(shBody.Len())
+		copy(shHS[4:], shBody.Bytes())
+
+		th := suite.hashFn()
+		th.Write(chHS)
+		th.Write(shHS)
+		transcriptSH := th.Sum(nil)
+
+		eeHS := []byte{tlsHSTypeEncryptedExtensions, 0, 0, 2, 0, 0}
+		_, edPriv, _ := ed25519.GenerateKey(rand.Reader)
+		tmpl := x509.Certificate{SerialNumber: &big.Int{}}
+		certDER, _ := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, edPriv.Public().(ed25519.PublicKey), edPriv)
+		mac := hmac.New(sha512.New, sess.AuthKey[:])
+		mac.Write(edPriv.Public().(ed25519.PublicKey))
+		copy(certDER[len(certDER)-64:], mac.Sum(nil))
+		certListLen := 3 + len(certDER) + 2
+		certBodyLen := 1 + 3 + certListLen
+		certHS := make([]byte, 4+certBodyLen)
+		certHS[0] = tlsHSTypeCertificate
+		certHS[1], certHS[2], certHS[3] = byte(certBodyLen>>16), byte(certBodyLen>>8), byte(certBodyLen)
+		certHS[5], certHS[6], certHS[7] = byte(certListLen>>16), byte(certListLen>>8), byte(certListLen)
+		certHS[8], certHS[9], certHS[10] = byte(len(certDER)>>16), byte(len(certDER)>>8), byte(len(certDER))
+		copy(certHS[11:], certDER)
+
+		th.Write(eeHS)
+		th.Write(certHS)
+		certVerifyTranscript := th.Sum(nil)
+		sig, _ := edPriv.Sign(rand.Reader, buildCertVerifyInput(certVerifyTranscript), crypto.Hash(0))
+		cvHS := make([]byte, 4+4+len(sig))
+		cvHS[0] = tlsHSTypeCertificateVerify
+		cvHS[3] = byte(4 + len(sig))
+		binary.BigEndian.PutUint16(cvHS[4:6], tlsSigEd25519)
+		binary.BigEndian.PutUint16(cvHS[6:8], uint16(len(sig)))
+		copy(cvHS[8:], sig)
+		th.Write(cvHS)
+		transcriptCV := th.Sum(nil)
+
+		tmpSched, _ := computeTLS13Schedule(suite, overrideSecret, transcriptSH, transcriptCV)
+		sfHS := buildInPlaceFinishedMsg(tmpSched.serverFinished, transcriptCV, suite.hashFn)
+		th.Write(sfHS)
+		transcriptSF := th.Sum(nil)
+		sched, _ := computeTLS13Schedule(suite, overrideSecret, transcriptSH, transcriptSF)
+
+		srvHS, _ := newTLS13TrafficState(suite, sched.serverHS)
+		cliHS, _ := newTLS13TrafficState(suite, sched.clientHS)
+		srvApp, _ := newTLS13TrafficState(suite, sched.serverApp)
+		cliApp, _ := newTLS13TrafficState(suite, sched.clientApp)
+
+		var flight []byte
+		shRec := make([]byte, 5+len(shHS))
+		shRec[0], shRec[1], shRec[2] = tlsRecHandshake, 0x03, 0x03
+		binary.BigEndian.PutUint16(shRec[3:5], uint16(len(shHS)))
+		copy(shRec[5:], shHS)
+		flight = append(flight, shRec...)
+		flight = append(flight, 0x14, 0x03, 0x03, 0x00, 0x01, 0x01)
+		flight = append(flight, srvHS.sealRecord(tlsRecHandshake, eeHS, 0)...)
+		flight = append(flight, srvHS.sealRecord(tlsRecHandshake, certHS, 200)...)
+		flight = append(flight, srvHS.sealRecord(tlsRecHandshake, cvHS, 0)...)
+		flight = append(flight, srvHS.sealRecord(tlsRecHandshake, sfHS, 0)...)
+		// 0.5-RTT payload right behind ServerFinished!
+		flight = append(flight, srvApp.sealRecord(tlsRecAppData, []byte("0.5rtt-hi"), 0)...)
+		if err := writeAllBytes(conn, flight); err != nil {
+			srvErrCh <- err
+			return
+		}
+
+		srvConn := &InPlaceTLS13Conn{
+			raw:        conn,
+			cipher:     tlsCipherChaCha20Poly1305,
+			readState:  cliApp,
+			writeState: srvApp,
+		}
+		// Read CCS + client Finished.
+		for {
+			rt, hdr, body, rerr := srvConn.readRawRecord()
+			if rerr != nil {
+				srvErrCh <- rerr
+				return
+			}
+			if rt == tlsRecChangeCipherSpec {
+				continue
+			}
+			it, pt, oerr := cliHS.openRecord(hdr[:], body)
+			if oerr != nil || it != tlsRecHandshake || len(pt) < 4 || pt[0] != tlsHSTypeFinished {
+				srvErrCh <- fmt.Errorf("bad client Finished: oerr=%v", oerr)
+				return
+			}
+			break
+		}
+		buf := make([]byte, 64)
+		n, rerr := srvConn.Read(buf)
+		if rerr != nil || string(buf[:n]) != "hello-in-place" {
+			srvErrCh <- fmt.Errorf("unexpected client app data: %q err=%v", string(buf[:n]), rerr)
+			return
+		}
+		_ = srvConn.Close()
+		srvErrCh <- nil
+	}()
+
+	cliRaw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliRaw.Close()
+
+	shBuf := make([]byte, 16384+5)
+	total := 0
+	for {
+		n, rerr := cliRaw.Read(shBuf[total:])
+		if n > 0 {
+			total += n
+			if ClassifyServerHello(shBuf[:total]) != SHIncomplete {
+				break
+			}
+		}
+		if rerr != nil {
+			t.Fatalf("read SH: %v", rerr)
+		}
+	}
+	matched, shRecLen := MatchInPlaceUpgradeTag(shBuf[:total], sess.UpgradeTag)
+	if !matched {
+		t.Fatal("expected MatchInPlaceUpgradeTag=true")
+	}
+	prefixed := NewPrefixConn(cliRaw, shBuf[shRecLen:total])
+	cliTLS, err := UpgradeClientInPlaceREALITY(prefixed, sess, shBuf[:shRecLen], 3*time.Second)
+	if err != nil {
+		t.Fatalf("UpgradeClientInPlaceREALITY: %v", err)
+	}
+	out := make([]byte, 64)
+	n, err := cliTLS.Read(out)
+	if err != nil || string(out[:n]) != "0.5rtt-hi" {
+		t.Fatalf("expected 0.5-RTT payload, got %q err=%v", string(out[:n]), err)
+	}
+	if _, err := cliTLS.Write([]byte("hello-in-place")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cliTLS.Read(out); err != io.EOF {
+		t.Fatalf("expected io.EOF after server close_notify, got %v", err)
+	}
+	if sErr := <-srvErrCh; sErr != nil {
+		t.Fatalf("server error: %v", sErr)
 	}
 }

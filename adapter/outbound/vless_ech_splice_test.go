@@ -863,3 +863,55 @@ func TestMihomoKnownNonTLSPortAndBackoff(t *testing.T) {
 		t.Fatal("expected clear() to reset cache entry")
 	}
 }
+
+func TestMihomoVisionNewConnNoXTLS(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	uid := uuid.Must(uuid.FromString("22222222-2222-2222-2222-222222222222"))
+	vc := vision.NewConnNoXTLS(c1, uid)
+	if vc.WriterReplaceable() || vc.ReaderReplaceable() {
+		t.Fatal("expected Vision filtering active before CommandPaddingEnd")
+	}
+
+	readErr := make(chan error, 1)
+	go func() {
+		b := make([]byte, 64)
+		n, rErr := vc.Read(b)
+		if rErr != nil {
+			readErr <- rErr
+			return
+		}
+		if string(b[:n]) != "origin-sh-0.5rtt" {
+			readErr <- bytes.ErrTooLarge
+			return
+		}
+		readErr <- nil
+	}()
+
+	// Server writes Vision header: 16B UUID + cmd=0x01(CommandPaddingEnd) + len=16 + pad=4 + data + pad + raw tail.
+	payload := []byte("origin-sh-0.5rtt")
+	frame := make([]byte, 0, 16+5+len(payload)+4+2)
+	frame = append(frame, uid.Bytes()...)
+	frame = append(frame, 0x01, 0, byte(len(payload)), 0, 4)
+	frame = append(frame, payload...)
+	frame = append(frame, 0, 0, 0, 0)
+	frame = append(frame, []byte("ok")...)
+	writeDone := make(chan error, 1)
+	go func() {
+		_, wErr := c2.Write(frame)
+		writeDone <- wErr
+	}()
+	if err := <-readErr; err != nil {
+		t.Fatalf("Vision NewConnNoXTLS Read: %v", err)
+	}
+	b2 := make([]byte, 8)
+	n, rErr := vc.Read(b2)
+	if rErr != nil || string(b2[:n]) != "ok" {
+		t.Fatalf("Vision NewConnNoXTLS post-padding Read: %q err=%v", string(b2[:n]), rErr)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("Vision pipe write: %v", err)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gofrs/uuid/v5"
 	"github.com/metacubex/mihomo/common/buf"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/pool"
@@ -773,7 +774,7 @@ func (c *echSpliceConn) activate(parsed *tlsC.ParsedECHClientHello, origCH, trai
 		copy(origAll[len(origCH):], trailing)
 	}
 
-	masked, err := tlsC.MaskECHClientHelloParsed(
+	sess, err := tlsC.MaskECHClientHelloSession(
 		parsed,
 		c.v.realityConfig.PublicKey,
 		c.getSalt(),
@@ -784,6 +785,7 @@ func (c *echSpliceConn) activate(parsed *tlsC.ParsedECHClientHello, origCH, trai
 	if err != nil {
 		return c.fallbackToStandard(origAll, false)
 	}
+	masked := sess.MaskedCH
 
 	dialCtx, dialCancel := context.WithTimeout(c.closeCtx, C.DefaultTCPTimeout)
 	rawConn, err := c.v.dialContext(dialCtx)
@@ -799,13 +801,8 @@ func (c *echSpliceConn) activate(parsed *tlsC.ParsedECHClientHello, origCH, trai
 	}
 
 	_ = rawConn.SetWriteDeadline(time.Now().Add(echSpliceProbeTimeout))
-	var wErr error
-	if len(trailing) > 0 {
-		bufs := net.Buffers{masked, trailing}
-		_, wErr = bufs.WriteTo(rawConn)
-	} else {
-		wErr = writeAllBytes(rawConn, masked)
-	}
+	// Hold trailing bytes until ServerHello confirms whether we splice directly or upgrade in-place.
+	wErr := writeAllBytes(rawConn, masked)
 	if wErr != nil {
 		_ = rawConn.Close()
 		c.clearProbingConn()
@@ -857,6 +854,39 @@ func (c *echSpliceConn) activate(parsed *tlsC.ParsedECHClientHello, origCH, trai
 		shCopy := make([]byte, total)
 		copy(shCopy, shBuf[:total])
 		_ = pool.Put(shPool)
+
+		if matched, shRecLen := tlsC.MatchInPlaceUpgradeTag(shCopy, sess.UpgradeTag); matched {
+			prefixed := tlsC.NewPrefixConn(rawConn, shCopy[shRecLen:])
+			tlsConn, upErr := tlsC.UpgradeClientInPlaceREALITY(prefixed, sess, shCopy[:shRecLen], echSpliceProbeTimeout)
+			if upErr != nil {
+				_ = rawConn.Close()
+				c.clearProbingConn()
+				return c.fallbackToStandard(origAll, true)
+			}
+			visionConn := vision.NewConnNoXTLS(tlsConn, uuid.FromBytesOrNil(sess.VisionUUID[:]))
+			if len(trailing) > 0 {
+				if err := writeAllBytes(visionConn, trailing); err != nil {
+					_ = visionConn.Close()
+					c.clearProbingConn()
+					c.finishInit(nil, echModeClosed, err)
+					return err
+				}
+			}
+			c.v.skipSplice.clear(c.targetKey)
+			c.finishInit(visionConn, echModeFallback, nil)
+			if log.Level() == log.DEBUG {
+				log.Debugln("[REALITY ECH-Splice] %s -> in-place upgraded to REALITY+Vision", c.metadata.RemoteAddress())
+			}
+			return nil
+		}
+
+		if len(trailing) > 0 {
+			if wErr := writeAllBytes(rawConn, trailing); wErr != nil {
+				_ = rawConn.Close()
+				c.clearProbingConn()
+				return c.fallbackToStandard(origAll, false)
+			}
+		}
 		c.v.skipSplice.clear(c.targetKey)
 		c.mu.Lock()
 		c.pendingRead = shCopy
