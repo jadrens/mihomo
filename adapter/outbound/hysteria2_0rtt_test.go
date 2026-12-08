@@ -51,15 +51,16 @@ func generateSelfSignedCert(t *testing.T) tls.Certificate {
 
 type testHy2ZeroRTTServer struct {
 	auth         string
+	udpEnabled   bool
 	ln           *quic.EarlyListener
 	tr           *quic.Transport
 	pc           net.PacketConn
 	zeroRTTCount atomic.Int32
 }
 
-func startTestHy2ZeroRTTServer(t *testing.T, auth string) *testHy2ZeroRTTServer {
+func startTestHy2ZeroRTTServerAt(t *testing.T, addr string, auth string, udpEnabled bool) *testHy2ZeroRTTServer {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	pc, err := net.ListenPacket("udp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,18 +81,27 @@ func startTestHy2ZeroRTTServer(t *testing.T, auth string) *testHy2ZeroRTTServer 
 		t.Fatal(err)
 	}
 	s := &testHy2ZeroRTTServer{
-		auth: auth,
-		ln:   ln,
-		tr:   tr,
-		pc:   pc,
+		auth:       auth,
+		udpEnabled: udpEnabled,
+		ln:         ln,
+		tr:         tr,
+		pc:         pc,
 	}
 	go s.acceptLoop()
 	t.Cleanup(func() {
-		_ = ln.Close()
-		_ = tr.Close()
-		_ = pc.Close()
+		s.Close()
 	})
 	return s
+}
+
+func (s *testHy2ZeroRTTServer) Close() {
+	_ = s.ln.Close()
+	_ = s.tr.Close()
+	_ = s.pc.Close()
+}
+
+func startTestHy2ZeroRTTServer(t *testing.T, auth string) *testHy2ZeroRTTServer {
+	return startTestHy2ZeroRTTServerAt(t, "127.0.0.1:0", auth, true)
 }
 
 func (s *testHy2ZeroRTTServer) acceptLoop() {
@@ -121,7 +131,11 @@ func (s *testHy2ZeroRTTServer) handleConn(conn *quic.Conn) {
 		if r.Method == http.MethodPost && r.URL.Path == "/auth" && r.Header.Get("Hysteria-Auth") == s.auth {
 			authOK.Store(true)
 			authOnce.Do(func() { close(authReady) })
-			w.Header().Set("Hysteria-UDP", "true")
+			if s.udpEnabled {
+				w.Header().Set("Hysteria-UDP", "true")
+			} else {
+				w.Header().Set("Hysteria-UDP", "false")
+			}
 			w.Header().Set("Hysteria-CC-RX", "0")
 			w.WriteHeader(233)
 			return
@@ -306,6 +320,128 @@ func TestHysteria2EnableZeroRTT(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		if srv.zeroRTTCount.Load() != before {
 			t.Fatalf("expected no 0-RTT connection when enable-zero-rtt=false, got delta=%d", srv.zeroRTTCount.Load()-before)
+		}
+	})
+
+	t.Run("ZeroRTTRejectedRecovery", func(t *testing.T) {
+		srv1 := startTestHy2ZeroRTTServerAt(t, "127.0.0.1:0", pass, true)
+		srv1Addr := srv1.ln.Addr().(*net.UDPAddr)
+
+		hy2, err := NewHysteria2(Hysteria2Option{
+			Name:           "hy2-reject",
+			Server:         "127.0.0.1",
+			Port:           srv1Addr.Port,
+			Password:       pass,
+			SNI:            "localhost",
+			SkipCertVerify: true,
+			EnableZeroRTT:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hy2.Close()
+
+		// 1st connection: caches ticket from srv1.
+		c1, err := hy2.DialContext(context.Background(), meta)
+		if err != nil {
+			t.Fatalf("cold dial failed: %v", err)
+		}
+		if _, err := c1.Write([]byte("before-restart")); err != nil {
+			t.Fatalf("cold write failed: %v", err)
+		}
+		buf := make([]byte, 64)
+		n, err := c1.Read(buf)
+		if err != nil && !(err == io.EOF && n > 0) {
+			t.Fatalf("cold read failed: %v", err)
+		}
+		if string(buf[:n]) != "before-restart" {
+			t.Fatalf("cold echo mismatch: got %q", string(buf[:n]))
+		}
+		_ = c1.Close()
+		time.Sleep(50 * time.Millisecond)
+
+		// Restart server on the same port with a brand new TLS ticket key (forces 0-RTT rejection).
+		_ = hy2.client.CloseWithError(context.Canceled)
+		srv1.Close()
+		srv2 := startTestHy2ZeroRTTServerAt(t, srv1Addr.String(), pass, true)
+		defer srv2.Close()
+
+		// Reconnect: 0-RTT rejected by srv2 -> must recover via NextConnection & replay first stream.
+		c2, err := hy2.DialContext(context.Background(), meta)
+		if err != nil {
+			t.Fatalf("post-restart dial failed: %v", err)
+		}
+		if _, err := c2.Write([]byte("after-reject")); err != nil {
+			t.Fatalf("post-restart write failed: %v", err)
+		}
+		n, err = c2.Read(buf)
+		if err != nil && !(err == io.EOF && n > 0) {
+			t.Fatalf("post-restart read failed: %v", err)
+		}
+		if string(buf[:n]) != "after-reject" {
+			t.Fatalf("post-restart echo mismatch: got %q", string(buf[:n]))
+		}
+		_ = c2.Close()
+		time.Sleep(50 * time.Millisecond)
+
+		// Subsequent reconnect must cache srv2's ticket and trigger 0-RTT again!
+		_ = hy2.client.CloseWithError(context.Canceled)
+		c3, err := hy2.DialContext(context.Background(), meta)
+		if err != nil {
+			t.Fatalf("2nd reconnect dial failed: %v", err)
+		}
+		if _, err := c3.Write([]byte("0rtt-again")); err != nil {
+			t.Fatalf("2nd reconnect write failed: %v", err)
+		}
+		n, err = c3.Read(buf)
+		if err != nil && !(err == io.EOF && n > 0) {
+			t.Fatalf("2nd reconnect read failed: %v", err)
+		}
+		if string(buf[:n]) != "0rtt-again" {
+			t.Fatalf("2nd reconnect echo mismatch: got %q", string(buf[:n]))
+		}
+		_ = c3.Close()
+		time.Sleep(50 * time.Millisecond)
+		if srv2.zeroRTTCount.Load() < 1 {
+			t.Fatalf("expected srv2 to observe Used0RTT=true after recovery, got %d", srv2.zeroRTTCount.Load())
+		}
+	})
+
+	t.Run("UDPDisabledReturnsErrorImmediately", func(t *testing.T) {
+		srvNoUDP := startTestHy2ZeroRTTServerAt(t, "127.0.0.1:0", pass, false)
+		noUDPAddr := srvNoUDP.ln.Addr().(*net.UDPAddr)
+
+		hy2, err := NewHysteria2(Hysteria2Option{
+			Name:           "hy2-noudp",
+			Server:         "127.0.0.1",
+			Port:           noUDPAddr.Port,
+			Password:       pass,
+			SNI:            "localhost",
+			SkipCertVerify: true,
+			EnableZeroRTT:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hy2.Close()
+
+		// Warm up ticket via TCP.
+		c1, err := hy2.DialContext(context.Background(), meta)
+		if err != nil {
+			t.Fatalf("warmup dial failed: %v", err)
+		}
+		_, _ = c1.Write([]byte("warmup"))
+		buf := make([]byte, 32)
+		_, _ = c1.Read(buf)
+		_ = c1.Close()
+		time.Sleep(50 * time.Millisecond)
+
+		// Reconnect in 0-RTT and call ListenPacketContext immediately: must wait for auth and report UDP disabled.
+		_ = hy2.client.CloseWithError(context.Canceled)
+		pc, err := hy2.ListenPacketContext(context.Background(), meta)
+		if err == nil {
+			_ = pc.Close()
+			t.Fatalf("expected ListenPacketContext to fail when server disables UDP")
 		}
 	})
 }
