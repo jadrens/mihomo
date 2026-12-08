@@ -44,11 +44,17 @@ type DstAddr struct {
 }
 
 // Client is vless connection generator
+// Client is a VLESS outbound client.
 type Client struct {
 	uuid        uuid.UUID
 	Addons      *Addons
 	addonsBytes []byte
 	VisionSeed  *vision.SeedConfig
+}
+
+// UUID returns the raw 16-byte VLESS user UUID.
+func (c *Client) UUID() [16]byte {
+	return [16]byte(c.uuid)
 }
 
 // StreamConn return a Conn with net.Conn and DstAddr

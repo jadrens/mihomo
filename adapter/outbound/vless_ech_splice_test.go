@@ -145,7 +145,7 @@ func verifyOuterECHExtension(t *testing.T, rec []byte, priv *ecdh.PrivateKey, se
 			}
 			salt := tlsC.DeriveECHSpliceSalt(secret)
 			info := make([]byte, 0, 31+32+32+1)
-			info = append(info, "xray-reality-ech-splice-v2-aead"...)
+			info = append(info, "xray-reality-ech-splice-v3-aead"...)
 			info = append(info, data[8:40]...)
 			info = append(info, priv.PublicKey().Bytes()...)
 			info = append(info, data[5])
@@ -161,7 +161,7 @@ func verifyOuterECHExtension(t *testing.T, rec []byte, priv *ecdh.PrivateKey, se
 				aad[i] = 0
 			}
 			if _, err := gcm.Open(nil, km[16:28], data[42:42+pLen], aad); err != nil {
-				t.Fatalf("failed to decrypt outer Wire v2 ECH payload: %v", err)
+				t.Fatalf("failed to decrypt outer Wire v3 ECH payload: %v", err)
 			}
 			return
 		}

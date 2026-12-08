@@ -781,6 +781,7 @@ func (c *echSpliceConn) activate(parsed *tlsC.ParsedECHClientHello, origCH, trai
 		c.getSalt(),
 		c.coverSNI,
 		c.target,
+		c.v.client.UUID(),
 		time.Now(),
 	)
 	if err != nil {

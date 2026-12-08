@@ -98,9 +98,11 @@ func TestInspectFirstWriteAndMaskECH(t *testing.T) {
 		t.Fatalf("HTTP verdict=%d err=%v", verdict, err)
 	}
 
-	// Verify MaskECHClientHello output structure & Wire v2 AEAD decryption with full ClientHello AAD.
+	// Verify MaskECHClientHello output structure & Wire v3 AEAD decryption with full ClientHello AAD.
 	target := ECHSpliceTarget{AddrType: ECHAtypDomain, Domain: "www.google.com", Port: 443}
-	masked, err := MaskECHClientHello(ch13, priv.PublicKey(), secret, coverSNI, target, time.Unix(1770000000, 0))
+	wantUUID := [16]byte{0x11, 0x22, 0x33, 0x44, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	ts := time.Unix(1770000000, 0)
+	masked, err := MaskECHClientHello(ch13, priv.PublicKey(), secret, coverSNI, target, wantUUID, ts)
 	if err != nil {
 		t.Fatalf("MaskECHClientHello: %v", err)
 	}
@@ -148,13 +150,22 @@ func TestInspectFirstWriteAndMaskECH(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AEAD open failed: %v", err)
 	}
-	if pt[0] != echPayloadVersion || !bytes.Contains(pt, []byte("www.google.com")) {
+	if pt[0] != echPayloadVersion {
 		t.Fatalf("decrypted plaintext invalid: version=%d", pt[0])
+	}
+	if (pt[1] & (echFlagSNIMatchesTarget | echFlagDefaultPort443)) != (echFlagSNIMatchesTarget | echFlagDefaultPort443) {
+		t.Fatalf("expected SNIMatchesTarget|DefaultPort443 flags, got 0x%02x", pt[1])
+	}
+	if binary.BigEndian.Uint32(pt[2:6]) != uint32(ts.Unix()) {
+		t.Fatalf("4B ts_sec mismatch: got %d want %d", binary.BigEndian.Uint32(pt[2:6]), uint32(ts.Unix()))
+	}
+	if !bytes.Equal(pt[6:22], wantUUID[:]) {
+		t.Fatalf("UUID mismatch in Wire v3 plaintext")
 	}
 
 	// Refuse FakeIP targets.
 	if _, err := MaskECHClientHello(ch13, priv.PublicKey(), secret, coverSNI,
-		ECHSpliceTarget{AddrType: ECHAtypIPv4, IP: netip.MustParseAddr("198.18.0.10"), Port: 443}, time.Now()); err == nil {
+		ECHSpliceTarget{AddrType: ECHAtypIPv4, IP: netip.MustParseAddr("198.18.0.10"), Port: 443}, wantUUID, time.Now()); err == nil {
 		t.Fatal("expected FakeIP refusal")
 	}
 }
@@ -249,7 +260,7 @@ func TestClassifyServerHelloAndHRRMihomo(t *testing.T) {
 			t.Fatalf("expected validateECHTarget to reject %+v", tgt)
 		}
 	}
-	if _, err := MaskECHClientHello(ch13, priv.PublicKey(), "sec", "1.1.1.1", ECHSpliceTarget{AddrType: ECHAtypDomain, Domain: "www.example.com", Port: 443}, time.Now()); err == nil {
+	if _, err := MaskECHClientHello(ch13, priv.PublicKey(), "sec", "1.1.1.1", ECHSpliceTarget{AddrType: ECHAtypDomain, Domain: "www.example.com", Port: 443}, [16]byte{}, time.Now()); err == nil {
 		t.Fatal("expected IP coverSNI to be rejected")
 	}
 	dup := buildTestECHClientHello("www.example.com", true,
@@ -283,7 +294,7 @@ func BenchmarkMihomoMaskECHClientHello(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		if _, err := MaskECHClientHelloParsed(ch, serverPub, salt[:], "cover.example.com", target, now); err != nil {
+		if _, err := MaskECHClientHelloParsed(ch, serverPub, salt[:], "cover.example.com", target, [16]byte{}, now); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -304,7 +315,7 @@ func TestMihomoInPlaceREALITYUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := ECHSpliceTarget{AddrType: ECHAtypDomain, Domain: "tls12.example.com", Port: 443}
-	sess, err := MaskECHClientHelloSession(ch, srvStaticPriv.PublicKey(), salt[:], "cover.example.com", target, time.Now())
+	sess, err := MaskECHClientHelloSession(ch, srvStaticPriv.PublicKey(), salt[:], "cover.example.com", target, [16]byte{}, time.Now())
 	if err != nil {
 		t.Fatalf("MaskECHClientHelloSession: %v", err)
 	}
@@ -674,7 +685,7 @@ func TestMihomoInPlaceRound2Regressions(t *testing.T) {
 	priv, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	ch, _ := parseECHClientHello(buildTestECHClientHello("www.example.com", true))
 	tgt := ECHSpliceTarget{AddrType: ECHAtypDomain, Domain: "www.example.com", Port: 443}
-	if _, err := MaskECHClientHelloSession(ch, priv.PublicKey(), []byte("short-salt"), "cover.example.com", tgt, time.Now()); err == nil {
+	if _, err := MaskECHClientHelloSession(ch, priv.PublicKey(), []byte("short-salt"), "cover.example.com", tgt, [16]byte{}, time.Now()); err == nil {
 		t.Fatal("expected MaskECHClientHelloSession to reject non-32-byte salt")
 	}
 }

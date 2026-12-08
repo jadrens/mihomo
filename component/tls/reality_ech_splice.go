@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/netip"
 	"strings"
 	"time"
@@ -28,13 +29,19 @@ const (
 	// origin; those must go through standard REALITY without cache poisoning.
 	ECHFirstWriteBypassTLS13
 
-	echPayloadVersion = 2
+	echPayloadVersion = 3
 
 	echTypeOuter     = 0x00
 	echKDFHKDFSHA256 = 0x0001
 	echAEADAES128GCM = 0x0001
 	echExtHeaderLen  = 42 // type(1) + kdf(2) + aead(2) + cfgID(1) + encLen(2) + enc(32) + payloadLen(2)
 	echMinPayloadLen = 144
+
+	echFlagInPlaceReality   byte = 0x01
+	echFlagSNIMatchesTarget byte = 0x02
+	echFlagHasOrigECH       byte = 0x04
+	echFlagDefaultPort443   byte = 0x08
+	echNoSNIIdx             byte = 0xff
 
 	ECHAtypIPv4   = 1
 	ECHAtypDomain = 2
@@ -63,13 +70,13 @@ func isGREASE(v uint16) bool {
 
 // DeriveECHSpliceSalt precomputes the HKDF salt for a configured ECH-Splice secret.
 func DeriveECHSpliceSalt(secret string) [32]byte {
-	return sha256.Sum256([]byte("xray-reality-ech-splice-v2:" + secret))
+	return sha256.Sum256([]byte("xray-reality-ech-splice-v3:" + secret))
 }
 
 func deriveECHAEAD(shared, salt, ephPub, serverPub []byte, cfgID byte) (cipher.AEAD, [12]byte, error) {
 	var nonce [12]byte
 	var infoBuf [96]byte
-	info := append(infoBuf[:0], "xray-reality-ech-splice-v2-aead"...)
+	info := append(infoBuf[:0], "xray-reality-ech-splice-v3-aead"...)
 	info = append(info, ephPub...)
 	info = append(info, serverPub...)
 	info = append(info, cfgID)
@@ -561,9 +568,9 @@ func computeRFC9849CTLen(rawPTLen int) int {
 	return targetCT
 }
 
-// MaskECHClientHello rewrites a TLS 1.3 ClientHello with a Wire v2 RFC-9849 ECH-Splice payload
+// MaskECHClientHello rewrites a TLS 1.3 ClientHello with a Wire v3 RFC-9849 ECH-Splice payload
 // and an outer cover SNI, binding the full outer ClientHello (with zeroed ECH payload) as AAD.
-func MaskECHClientHello(orig []byte, serverPub *ecdh.PublicKey, secret, coverSNI string, target ECHSpliceTarget, now time.Time) ([]byte, error) {
+func MaskECHClientHello(orig []byte, serverPub *ecdh.PublicKey, secret, coverSNI string, target ECHSpliceTarget, userUUID [16]byte, now time.Time) ([]byte, error) {
 	if secret == "" {
 		return nil, errors.New("invalid ECH-Splice mask parameters")
 	}
@@ -572,13 +579,13 @@ func MaskECHClientHello(orig []byte, serverPub *ecdh.PublicKey, secret, coverSNI
 		return nil, err
 	}
 	salt := DeriveECHSpliceSalt(secret)
-	return MaskECHClientHelloParsed(ch, serverPub, salt[:], coverSNI, target, now)
+	return MaskECHClientHelloParsed(ch, serverPub, salt[:], coverSNI, target, userUUID, now)
 }
 
 // MaskECHClientHelloParsed serializes a masked outer ClientHello from an already-parsed ClientHello
 // using a precomputed secret salt.
-func MaskECHClientHelloParsed(chIn *ParsedECHClientHello, serverPub *ecdh.PublicKey, salt []byte, coverSNI string, target ECHSpliceTarget, now time.Time) ([]byte, error) {
-	sess, err := MaskECHClientHelloSession(chIn, serverPub, salt, coverSNI, target, now)
+func MaskECHClientHelloParsed(chIn *ParsedECHClientHello, serverPub *ecdh.PublicKey, salt []byte, coverSNI string, target ECHSpliceTarget, userUUID [16]byte, now time.Time) ([]byte, error) {
+	sess, err := MaskECHClientHelloSession(chIn, serverPub, salt, coverSNI, target, userUUID, now)
 	if err != nil {
 		return nil, err
 	}
@@ -622,7 +629,7 @@ func clientOffersCompatibleInPlaceParams(ch *ParsedECHClientHello) bool {
 
 // MaskECHClientHelloSession masks a pre-parsed ClientHello and retains ephemeral keys and derived
 // authentication/Vision material for 0-RTT in-place REALITY upgrade on TLS 1.2 or HRR targets.
-func MaskECHClientHelloSession(chIn *ParsedECHClientHello, serverPub *ecdh.PublicKey, salt []byte, coverSNI string, target ECHSpliceTarget, now time.Time) (*ECHMaskSession, error) {
+func MaskECHClientHelloSession(chIn *ParsedECHClientHello, serverPub *ecdh.PublicKey, salt []byte, coverSNI string, target ECHSpliceTarget, userUUID [16]byte, now time.Time) (*ECHMaskSession, error) {
 	if chIn == nil || serverPub == nil || serverPub.Curve() != ecdh.X25519() || len(salt) != 32 {
 		return nil, errors.New("invalid ECH-Splice mask parameters")
 	}
@@ -635,30 +642,48 @@ func MaskECHClientHelloSession(chIn *ParsedECHClientHello, serverPub *ecdh.Publi
 	if !chIn.offersTLS13 {
 		return nil, errors.New("ClientHello does not offer TLS 1.3")
 	}
+	unixSec := now.Unix()
+	if unixSec < 0 || unixSec > math.MaxUint32 {
+		return nil, errors.New("ECH-Splice timestamp out of uint32 range")
+	}
 	ch := chIn.clone()
 
 	var origSNI []byte
-	origSNIIdx := int16(ch.sniExtIdx)
+	rawSNIIdx := echNoSNIIdx
 	if ch.sniExtIdx >= 0 {
+		if ch.sniExtIdx >= int(echNoSNIIdx) {
+			return nil, errors.New("TLS extension index exceeds Wire v3 limit")
+		}
+		rawSNIIdx = byte(ch.sniExtIdx)
 		origSNI = ch.extensions[ch.sniExtIdx].data
 		if len(origSNI) == 0 {
 			return nil, errors.New("original SNI extension is empty")
 		}
 	}
 
-	hadOrigECH := byte(0)
+	var flags byte
+	if clientOffersCompatibleInPlaceParams(ch) {
+		flags |= echFlagInPlaceReality
+	}
+	if target.Port == 443 {
+		flags |= echFlagDefaultPort443
+	}
+	if ch.sniExtIdx >= 0 && target.AddrType == ECHAtypDomain && bytes.Equal(origSNI, encodeECHSNIExtension(target.Domain)) {
+		flags |= echFlagSNIMatchesTarget
+	}
 	var origECH []byte
 	if ch.echExtIdx >= 0 {
-		hadOrigECH = 1
+		flags |= echFlagHasOrigECH
 		origECH = ch.extensions[ch.echExtIdx].data
 	}
 
 	var ptStack [256]byte
 	pt := ptStack[:0]
-	pt = append(pt, echPayloadVersion)
-	var tsBuf [8]byte
-	binary.BigEndian.PutUint64(tsBuf[:], uint64(now.UnixMilli()))
+	pt = append(pt, echPayloadVersion, flags)
+	var tsBuf [4]byte
+	binary.BigEndian.PutUint32(tsBuf[:], uint32(unixSec))
 	pt = append(pt, tsBuf[:]...)
+	pt = append(pt, userUUID[:]...)
 	pt = append(pt, target.AddrType)
 	switch target.AddrType {
 	case ECHAtypIPv4:
@@ -672,24 +697,30 @@ func MaskECHClientHelloSession(chIn *ParsedECHClientHello, serverPub *ecdh.Publi
 		pt = append(pt, target.Domain...)
 	}
 	var u16 [2]byte
-	binary.BigEndian.PutUint16(u16[:], target.Port)
-	pt = append(pt, u16[:]...)
-	binary.BigEndian.PutUint16(u16[:], uint16(origSNIIdx))
-	pt = append(pt, u16[:]...)
-	binary.BigEndian.PutUint16(u16[:], uint16(len(origSNI)))
-	pt = append(pt, u16[:]...)
-	pt = append(pt, origSNI...)
-	pt = append(pt, hadOrigECH)
-	binary.BigEndian.PutUint16(u16[:], uint16(len(origECH)))
-	pt = append(pt, u16[:]...)
-	pt = append(pt, origECH...)
+	if (flags & echFlagDefaultPort443) == 0 {
+		binary.BigEndian.PutUint16(u16[:], target.Port)
+		pt = append(pt, u16[:]...)
+	}
+	pt = append(pt, rawSNIIdx)
+	if rawSNIIdx != echNoSNIIdx && (flags&echFlagSNIMatchesTarget) == 0 {
+		binary.BigEndian.PutUint16(u16[:], uint16(len(origSNI)))
+		pt = append(pt, u16[:]...)
+		pt = append(pt, origSNI...)
+	}
+	if (flags & echFlagHasOrigECH) != 0 {
+		binary.BigEndian.PutUint16(u16[:], uint16(len(origECH)))
+		pt = append(pt, u16[:]...)
+		pt = append(pt, origECH...)
+	}
 
-	// Reserve at least 1 byte of padding for echCapInPlaceReality capability advertisement.
-	targetCTLen := computeRFC9849CTLen(len(pt) + 1 + 2)
-	padLen := (targetCTLen - 16) - (len(pt) + 2)
+	targetCTLen := computeRFC9849CTLen(len(pt) + 1)
+	padLen := (targetCTLen - 16) - (len(pt) + 1)
+	if padLen < 0 || padLen > 255 {
+		return nil, errors.New("unexpected Wire v3 padding length")
+	}
 	if padLen > 0 {
 		oldLen := len(pt)
-		need := oldLen + padLen + 2
+		need := oldLen + padLen + 1
 		if need <= cap(pt) {
 			pt = pt[:oldLen+padLen]
 			for i := oldLen; i < oldLen+padLen; i++ {
@@ -700,12 +731,8 @@ func MaskECHClientHelloSession(chIn *ParsedECHClientHello, serverPub *ecdh.Publi
 			copy(ext, pt)
 			pt = ext[:oldLen+padLen]
 		}
-		if clientOffersCompatibleInPlaceParams(ch) {
-			pt[oldLen] = echCapInPlaceReality
-		}
 	}
-	binary.BigEndian.PutUint16(u16[:], uint16(padLen))
-	pt = append(pt, u16[:]...)
+	pt = append(pt, byte(padLen))
 
 	ephPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
