@@ -1,11 +1,14 @@
 package vless
 
 import (
+	"bufio"
 	"net"
 
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/transport/vless/vision"
 
 	"github.com/gofrs/uuid/v5"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -42,25 +45,45 @@ type DstAddr struct {
 
 // Client is vless connection generator
 type Client struct {
-	uuid   uuid.UUID
-	Addons *Addons
+	uuid        uuid.UUID
+	Addons      *Addons
+	addonsBytes []byte
+	VisionSeed  *vision.SeedConfig
 }
 
 // StreamConn return a Conn with net.Conn and DstAddr
 func (c *Client) StreamConn(conn net.Conn, dst *DstAddr) (net.Conn, error) {
-	return newConn(conn, c, dst)
+	return newConn(conn, c, dst, false)
+}
+
+// StreamConnWithOptions returns a Conn with explicit Vision XTLS override control.
+func (c *Client) StreamConnWithOptions(conn net.Conn, dst *DstAddr, disableXTLS bool) (net.Conn, error) {
+	return newConn(conn, c, dst, disableXTLS)
 }
 
 func (c *Client) PacketConn(conn net.Conn, rAddr net.Addr) net.PacketConn {
-	return &PacketConn{conn, rAddr}
+	return &PacketConn{
+		Conn:   conn,
+		rAddr:  rAddr,
+		reader: bufio.NewReaderSize(conn, packetReadBufSize),
+	}
 }
 
 // NewClient return Client instance
 func NewClient(uuidStr string, addons *Addons) (*Client, error) {
 	uid := utils.UUIDMap(uuidStr)
+	var addonsBytes []byte
+	if addons != nil {
+		var err error
+		addonsBytes, err = proto.Marshal(addons)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	return &Client{
-		uuid:   uid,
-		Addons: addons,
+		uuid:        uid,
+		Addons:      addons,
+		addonsBytes: addonsBytes,
 	}, nil
 }

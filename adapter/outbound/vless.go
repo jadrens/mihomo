@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"strconv"
@@ -24,12 +25,12 @@ import (
 	"github.com/metacubex/mihomo/transport/tuic/common"
 	"github.com/metacubex/mihomo/transport/vless"
 	"github.com/metacubex/mihomo/transport/vless/encryption"
+	"github.com/metacubex/mihomo/transport/vless/vision"
 	"github.com/metacubex/mihomo/transport/vmess"
 	"github.com/metacubex/mihomo/transport/xhttp"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/quic-go"
-	vmessSing "github.com/metacubex/sing-vmess"
 	"github.com/metacubex/sing-vmess/packetaddr"
 	M "github.com/metacubex/sing/common/metadata"
 	"github.com/metacubex/tls"
@@ -53,6 +54,9 @@ type Vless struct {
 	restlsConfig    *restls.Config
 	jlsConfig       *jls.Config
 	realityConfig   *tlsC.RealityConfig
+	nonTLS13        *echNonTLS13Cache
+	skipSplice      *echNonTLS13Cache
+	echCB           *echCircuitBreaker
 }
 
 type VlessOption struct {
@@ -86,8 +90,53 @@ type VlessOption struct {
 	Fingerprint       string            `proxy:"fingerprint,omitempty"`
 	Certificate       string            `proxy:"certificate,omitempty"`
 	PrivateKey        string            `proxy:"private-key,omitempty"`
-	ServerName        string            `proxy:"servername,omitempty"`
-	ClientFingerprint string            `proxy:"client-fingerprint,omitempty"`
+	ServerName        string             `proxy:"servername,omitempty"`
+	ClientFingerprint string             `proxy:"client-fingerprint,omitempty"`
+	VisionSeed        *VisionSeedOptions `proxy:"vision-seed,omitempty"`
+}
+
+type VisionSeedOptions struct {
+	RegularMin int      `proxy:"regular-min,omitempty"`
+	RegularMax int      `proxy:"regular-max,omitempty"`
+	LongMin    int      `proxy:"long-min,omitempty"`
+	LongMax    int      `proxy:"long-max,omitempty"`
+	DelayMinMs int      `proxy:"delay-min-ms,omitempty"`
+	DelayMaxMs int      `proxy:"delay-max-ms,omitempty"`
+	IntervalMs int      `proxy:"interval-ms,omitempty"`
+	Packets    int      `proxy:"packets,omitempty"`
+	Scheme     []string `proxy:"scheme,omitempty"`
+}
+
+func (o *VisionSeedOptions) Parse(flow string) (*vision.SeedConfig, error) {
+	if o == nil {
+		return nil, nil
+	}
+	values := []int{
+		o.RegularMin, o.RegularMax,
+		o.LongMin, o.LongMax,
+		o.DelayMinMs, o.DelayMaxMs,
+		o.IntervalMs, o.Packets,
+	}
+	for _, v := range values {
+		if v < 0 || v > math.MaxUint32 {
+			return nil, errors.New("VLESS vision-seed values must be non-negative 32-bit integers")
+		}
+	}
+	cfg := &vision.SeedConfig{
+		RegularMin: uint32(o.RegularMin),
+		RegularMax: uint32(o.RegularMax),
+		LongMin:    uint32(o.LongMin),
+		LongMax:    uint32(o.LongMax),
+		DelayMinMs: uint32(o.DelayMinMs),
+		DelayMaxMs: uint32(o.DelayMaxMs),
+		IntervalMs: uint32(o.IntervalMs),
+		Packets:    uint32(o.Packets),
+		Scheme:     append([]string(nil), o.Scheme...),
+	}
+	if err := cfg.Validate(flow); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 type XHTTPOptions struct {
@@ -352,6 +401,13 @@ func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
 
 // DialContext implements C.ProxyAdapter
 func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+	if v.realityConfig != nil && v.realityConfig.EnableECHSplice && v.realityConfig.ECHSpliceSecret != "" &&
+		v.encryption == nil &&
+		isValidECHCoverSNI(v.option.ServerName) &&
+		metadata != nil && metadata.NetWork == C.TCP &&
+		(v.option.Network == "" || v.option.Network == "tcp") {
+		return v.dialECHSplice(ctx, metadata)
+	}
 	c, err := v.dialContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
@@ -392,9 +448,7 @@ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 			globalID = utils.GlobalID(metadata.SourceAddress())
 		}
 		return NewPacketConn(N.NewThreadSafePacketConn(
-			vmessSing.NewXUDPConn(c,
-				globalID,
-				M.SocksaddrFromNet(metadata.UDPAddr())),
+			vless.NewXUDPConn(c, globalID, metadata.UDPAddr()),
 		), v), nil
 	} else if v.option.PacketAddr {
 		return NewPacketConn(N.NewThreadSafePacketConn(
@@ -473,6 +527,11 @@ func NewVless(option VlessOption) (*Vless, error) {
 		}
 	}
 
+	visionSeed, err := option.VisionSeed.Parse(option.Flow)
+	if err != nil {
+		return nil, err
+	}
+
 	switch option.PacketEncoding {
 	case "packetaddr", "packet":
 		option.PacketAddr = true
@@ -490,6 +549,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 	if err != nil {
 		return nil, err
 	}
+	client.VisionSeed = visionSeed
 
 	v := &Vless{
 		Base: NewBase(BaseOption{
@@ -505,8 +565,11 @@ func NewVless(option VlessOption) (*Vless, error) {
 			RoutingMark:  option.RoutingMark,
 			Prefer:       option.IPVersion,
 		}),
-		client: client,
-		option: &option,
+		client:     client,
+		option:     &option,
+		nonTLS13:   newECHNonTLS13Cache(echNonTLS13TTL),
+		skipSplice: newECHNonTLS13Cache(echSkipSpliceTTL),
+		echCB:      newECHCircuitBreaker(),
 	}
 	v.dialer = option.NewDialer(v.DialOptions())
 

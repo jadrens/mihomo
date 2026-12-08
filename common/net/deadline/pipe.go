@@ -6,13 +6,16 @@ package deadline
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // PipeDeadline is an abstraction for handling timeouts.
 type PipeDeadline struct {
-	mu     sync.Mutex // Guards timer and cancel
+	mu     sync.Mutex // Guards timer, armed, and cancel
 	timer  *time.Timer
+	armed  bool
+	target atomic.Pointer[chan struct{}]
 	cancel chan struct{} // Must be non-nil
 }
 
@@ -30,10 +33,12 @@ func (d *PipeDeadline) Set(t time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.timer != nil && !d.timer.Stop() {
-		<-d.cancel // Wait for the timer callback to finish and close cancel
+	if d.armed {
+		if !d.timer.Stop() {
+			<-d.cancel // Wait for the in-flight timer callback to finish closing old cancel
+		}
+		d.armed = false
 	}
-	d.timer = nil
 
 	// Time is zero, then there is no deadline.
 	closed := isClosedChan(d.cancel)
@@ -44,14 +49,23 @@ func (d *PipeDeadline) Set(t time.Time) {
 		return
 	}
 
-	// Time in the future, setup a timer to cancel in the future.
+	// Time in the future, setup or reuse timer to cancel in the future.
 	if dur := time.Until(t); dur > 0 {
 		if closed {
 			d.cancel = make(chan struct{})
 		}
-		d.timer = time.AfterFunc(dur, func() {
-			close(d.cancel)
-		})
+		ch := d.cancel
+		d.target.Store(&ch)
+		d.armed = true
+		if d.timer == nil {
+			d.timer = time.AfterFunc(dur, func() {
+				if chp := d.target.Load(); chp != nil {
+					close(*chp)
+				}
+			})
+		} else {
+			d.timer.Reset(dur)
+		}
 		return
 	}
 

@@ -24,9 +24,10 @@ import (
 )
 
 type Service[T comparable] struct {
-	userMap  map[[16]byte]T
-	userFlow map[T]string
-	handler  Handler
+	userMap        map[[16]byte]T
+	userFlow       map[T]string
+	userVisionSeed map[T]*vision.SeedConfig
+	handler        Handler
 }
 
 type Handler interface {
@@ -51,6 +52,16 @@ func (s *Service[T]) UpdateUsers(userList []T, userUUIDList []string, userFlowLi
 	}
 	s.userMap = userMap
 	s.userFlow = userFlowMap
+}
+
+func (s *Service[T]) UpdateUserVisionSeeds(userList []T, userVisionSeedList []*vision.SeedConfig) {
+	seedMap := make(map[T]*vision.SeedConfig, len(userList))
+	for i, userName := range userList {
+		if i < len(userVisionSeedList) && userVisionSeedList[i] != nil {
+			seedMap[userName] = userVisionSeedList[i]
+		}
+	}
+	s.userVisionSeed = seedMap
 }
 
 var _ N.TCPConnectionHandler = (*Service[int])(nil)
@@ -121,10 +132,14 @@ func (s *Service[T]) NewConnection(ctx context.Context, conn net.Conn, metadata 
 	responseConn := &serverConn{ExtendedConn: bufio.NewExtendedConn(conn)}
 	switch requestFlow {
 	case vless.XRV:
-		conn, err = vision.NewConn(responseConn, conn, requestUUID)
+		visionConn, err := vision.NewConn(responseConn, conn, requestUUID)
 		if err != nil {
 			return E.Cause(err, "initialize vision")
 		}
+		if seed := s.userVisionSeed[user]; seed != nil {
+			visionConn.SetVisionSeed(seed)
+		}
+		conn = visionConn
 	case "":
 		conn = responseConn
 	default:

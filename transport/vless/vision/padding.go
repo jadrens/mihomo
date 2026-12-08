@@ -32,6 +32,10 @@ func ApplyPadding(buffer *buf.Buffer, command byte, userUUID *[]byte, paddingTLS
 		}
 	}
 
+	writeVisionFrame(buffer, command, userUUID, contentLen, paddingLen)
+}
+
+func writeVisionFrame(buffer *buf.Buffer, command byte, userUUID *[]byte, contentLen, paddingLen int32) {
 	binary.BigEndian.PutUint16(buffer.ExtendHeader(2), uint16(paddingLen))
 	binary.BigEndian.PutUint16(buffer.ExtendHeader(2), uint16(contentLen))
 	buffer.ExtendHeader(1)[0] = command
@@ -41,7 +45,9 @@ func ApplyPadding(buffer *buf.Buffer, command byte, userUUID *[]byte, paddingTLS
 	}
 
 	buffer.Extend(int(paddingLen))
-	log.Debugln("XTLS Vision write padding: command=%d, payloadLen=%d, paddingLen=%d", command, contentLen, paddingLen)
+	if log.Level() == log.DEBUG {
+		log.Debugln("XTLS Vision write padding: command=%d, payloadLen=%d, paddingLen=%d", command, contentLen, paddingLen)
+	}
 }
 
 const xrayBufSize = 8192
@@ -58,10 +64,14 @@ func (vc *Conn) ReshapeBuffer(buffer *buf.Buffer) []*buf.Buffer {
 		if cutAt < 21 || cutAt > bufferLimit {
 			cutAt = xrayBufSize / 2
 		}
-		buffer2 := options.NewBuffer() // ensure the new buffer can send used in vc.WriteBuffer
-		buf.Must(buf.Error(buffer2.ReadFullFrom(buffer, cutAt)))
-		buffers = append(buffers, buffer2)
+		buffers = append(buffers, takeBufferPrefix(buffer, cutAt, options))
 	}
 	buffers = append(buffers, buffer)
 	return buffers
+}
+
+func takeBufferPrefix(buffer *buf.Buffer, size int, options N.ReadWaitOptions) *buf.Buffer {
+	prefix := options.NewBuffer()
+	buf.Must(buf.Error(prefix.ReadFullFrom(buffer, size)))
+	return prefix
 }

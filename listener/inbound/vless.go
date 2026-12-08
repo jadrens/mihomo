@@ -1,18 +1,22 @@
 package inbound
 
 import (
+	"errors"
+	"math"
 	"strings"
 
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/listener/sing_vless"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/transport/vless/vision"
 )
 
 type VlessOption struct {
 	BaseOption
-	Users           []VlessUser   `inbound:"users"`
-	Decryption      string        `inbound:"decryption,omitempty"`
+	Users           []VlessUser       `inbound:"users"`
+	VisionSeed      *VisionSeedOption `inbound:"vision-seed,omitempty"`
+	Decryption      string            `inbound:"decryption,omitempty"`
 	WsPath          string        `inbound:"ws-path,omitempty"`
 	XHTTPConfig     XHTTPConfig   `inbound:"xhttp-config,omitempty"`
 	GrpcServiceName string        `inbound:"grpc-service-name,omitempty"`
@@ -30,9 +34,54 @@ type VlessOption struct {
 }
 
 type VlessUser struct {
-	Username string `inbound:"username,omitempty"`
-	UUID     string `inbound:"uuid"`
-	Flow     string `inbound:"flow,omitempty"`
+	Username   string            `inbound:"username,omitempty"`
+	UUID       string            `inbound:"uuid"`
+	Flow       string            `inbound:"flow,omitempty"`
+	VisionSeed *VisionSeedOption `inbound:"vision-seed,omitempty"`
+}
+
+type VisionSeedOption struct {
+	RegularMin int      `inbound:"regular-min,omitempty"`
+	RegularMax int      `inbound:"regular-max,omitempty"`
+	LongMin    int      `inbound:"long-min,omitempty"`
+	LongMax    int      `inbound:"long-max,omitempty"`
+	DelayMinMs int      `inbound:"delay-min-ms,omitempty"`
+	DelayMaxMs int      `inbound:"delay-max-ms,omitempty"`
+	IntervalMs int      `inbound:"interval-ms,omitempty"`
+	Packets    int      `inbound:"packets,omitempty"`
+	Scheme     []string `inbound:"scheme,omitempty"`
+}
+
+func (o *VisionSeedOption) Build(flow string) (*vision.SeedConfig, error) {
+	if o == nil {
+		return nil, nil
+	}
+	values := []int{
+		o.RegularMin, o.RegularMax,
+		o.LongMin, o.LongMax,
+		o.DelayMinMs, o.DelayMaxMs,
+		o.IntervalMs, o.Packets,
+	}
+	for _, v := range values {
+		if v < 0 || v > math.MaxUint32 {
+			return nil, errors.New("VLESS vision-seed values must be non-negative 32-bit integers")
+		}
+	}
+	cfg := &vision.SeedConfig{
+		RegularMin: uint32(o.RegularMin),
+		RegularMax: uint32(o.RegularMax),
+		LongMin:    uint32(o.LongMin),
+		LongMax:    uint32(o.LongMax),
+		DelayMinMs: uint32(o.DelayMinMs),
+		DelayMaxMs: uint32(o.DelayMaxMs),
+		IntervalMs: uint32(o.IntervalMs),
+		Packets:    uint32(o.Packets),
+		Scheme:     append([]string(nil), o.Scheme...),
+	}
+	if err := cfg.Validate(flow); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 type XHTTPConfig struct {
@@ -101,12 +150,28 @@ func NewVless(options *VlessOption) (*Vless, error) {
 	if err != nil {
 		return nil, err
 	}
+	var defaultSeed *vision.SeedConfig
+	if len(options.Users) == 0 && options.VisionSeed != nil {
+		defaultSeed, err = options.VisionSeed.Build("xtls-rprx-vision")
+		if err != nil {
+			return nil, err
+		}
+	}
 	users := make([]LC.VlessUser, len(options.Users))
 	for i, v := range options.Users {
+		seedOpt := v.VisionSeed
+		if seedOpt == nil {
+			seedOpt = options.VisionSeed
+		}
+		seedCfg, err := seedOpt.Build(v.Flow)
+		if err != nil {
+			return nil, err
+		}
 		users[i] = LC.VlessUser{
-			Username: v.Username,
-			UUID:     v.UUID,
-			Flow:     v.Flow,
+			Username:   v.Username,
+			UUID:       v.UUID,
+			Flow:       v.Flow,
+			VisionSeed: seedCfg,
 		}
 	}
 	return &Vless{
@@ -116,6 +181,7 @@ func NewVless(options *VlessOption) (*Vless, error) {
 			Enable:          true,
 			Listen:          base.RawAddress(),
 			Users:           users,
+			VisionSeed:      defaultSeed,
 			Decryption:      options.Decryption,
 			WsPath:          options.WsPath,
 			XHTTPConfig:     options.XHTTPConfig.Build(),

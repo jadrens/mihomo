@@ -5,18 +5,21 @@ import (
 
 	"github.com/metacubex/mihomo/listener/reality"
 	"github.com/metacubex/mihomo/listener/sing"
+	"github.com/metacubex/mihomo/transport/vless/vision"
 )
 
 type VlessUser struct {
-	Username string
-	UUID     string
-	Flow     string
+	Username   string
+	UUID       string
+	Flow       string
+	VisionSeed *vision.SeedConfig `yaml:"vision-seed,omitempty" json:"vision-seed,omitempty"`
 }
 
 type VlessServer struct {
 	Enable          bool
 	Listen          string
 	Users           []VlessUser
+	VisionSeed      *vision.SeedConfig `yaml:"vision-seed,omitempty" json:"vision-seed,omitempty"`
 	Decryption      string
 	WsPath          string
 	XHTTPConfig     XHTTPConfig
