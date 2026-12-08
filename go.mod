@@ -150,4 +150,4 @@ require (
 // for https://github.com/golang/protobuf/issues/1704
 replace google.golang.org/protobuf => github.com/metacubex/protobuf-go v0.0.0-20260306035419-7ceee0674686
 
-replace github.com/metacubex/sing-quic => ../sing-quic
+replace github.com/metacubex/sing-quic => github.com/jadrens/sing-quic v0.0.0-20261208114644-cf9850aaa63c
