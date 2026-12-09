@@ -98,7 +98,7 @@ func TestInspectFirstWriteAndMaskECH(t *testing.T) {
 		t.Fatalf("HTTP verdict=%d err=%v", verdict, err)
 	}
 
-	// Verify MaskECHClientHello output structure & Wire v3 AEAD decryption with full ClientHello AAD.
+	// Verify MaskECHClientHello output structure & Wire v4 EtM decryption with full ClientHello AAD.
 	target := ECHSpliceTarget{AddrType: ECHAtypDomain, Domain: "www.google.com", Port: 443}
 	wantUUID := [16]byte{0x11, 0x22, 0x33, 0x44, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
 	ts := time.Unix(1770000000, 0)
@@ -138,7 +138,7 @@ func TestInspectFirstWriteAndMaskECH(t *testing.T) {
 		t.Fatal(err)
 	}
 	salt := DeriveECHSpliceSalt(secret)
-	aead, nonce, err := deriveECHAEAD(shared, salt[:], ext[8:40], priv.PublicKey().Bytes(), ext[5])
+	ctr, macKey, err := deriveECHEtM(shared, salt[:], ext[8:40], priv.PublicKey().Bytes(), ext[5])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,21 +146,27 @@ func TestInspectFirstWriteAndMaskECH(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pt, err := aead.Open(nil, nonce[:], ext[42:42+pLen], aad)
+	pt, err := openECHPayloadEtM(ctr, macKey, aad, ext[42:42+pLen], nil)
 	if err != nil {
-		t.Fatalf("AEAD open failed: %v", err)
+		t.Fatalf("EtM open failed: %v", err)
 	}
-	if pt[0] != echPayloadVersion {
-		t.Fatalf("decrypted plaintext invalid: version=%d", pt[0])
+	if (pt[0] & echVersionHeaderMask) != echWireV4Marker {
+		t.Fatalf("decrypted plaintext invalid: ver_flags=0x%02x", pt[0])
 	}
-	if (pt[1] & (echFlagSNIMatchesTarget | echFlagDefaultPort443)) != (echFlagSNIMatchesTarget | echFlagDefaultPort443) {
-		t.Fatalf("expected SNIMatchesTarget|DefaultPort443 flags, got 0x%02x", pt[1])
+	if (pt[0] & (echFlagSNIMatchesTarget | echFlagDefaultPort443 | echFlagTokenizedDomain)) != (echFlagSNIMatchesTarget | echFlagDefaultPort443 | echFlagTokenizedDomain) {
+		t.Fatalf("expected SNIMatchesTarget|DefaultPort443|TokenizedDomain flags, got 0x%02x", pt[0])
 	}
-	if binary.BigEndian.Uint32(pt[2:6]) != uint32(ts.Unix()) {
-		t.Fatalf("4B ts_sec mismatch: got %d want %d", binary.BigEndian.Uint32(pt[2:6]), uint32(ts.Unix()))
+	gotTS24 := uint32(pt[1])<<16 | uint32(pt[2])<<8 | uint32(pt[3])
+	if gotTS24 != (uint32(ts.Unix()) & 0x00ffffff) {
+		t.Fatalf("3B ts24 mismatch: got 0x%06x want 0x%06x", gotTS24, uint32(ts.Unix())&0x00ffffff)
 	}
-	if !bytes.Equal(pt[6:22], wantUUID[:]) {
-		t.Fatalf("UUID mismatch in Wire v3 plaintext")
+	if gotShort := binary.BigEndian.Uint16(pt[4:6]); gotShort != DeriveECHUserShortID(wantUUID) {
+		t.Fatalf("userShortID mismatch in Wire v4 plaintext: got 0x%04x want 0x%04x", gotShort, DeriveECHUserShortID(wantUUID))
+	}
+	dLen := int(pt[7])
+	decDom, err := decodeDomainTokenized(pt[8 : 8+dLen])
+	if err != nil || decDom != "www.google.com" {
+		t.Fatalf("tokenized domain decode failed: dom=%q err=%v", decDom, err)
 	}
 
 	// Refuse FakeIP targets.
@@ -629,9 +635,9 @@ func (c *stubFailWriteConn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (c *stubFailWriteConn) Close() error                       { return nil }
-func (c *stubFailWriteConn) LocalAddr() net.Addr                { return &net.TCPAddr{} }
-func (c *stubFailWriteConn) RemoteAddr() net.Addr               { return &net.TCPAddr{} }
+func (c *stubFailWriteConn) Close() error                     { return nil }
+func (c *stubFailWriteConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *stubFailWriteConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
 func (c *stubFailWriteConn) SetDeadline(time.Time) error      { return nil }
 func (c *stubFailWriteConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *stubFailWriteConn) SetWriteDeadline(time.Time) error { return nil }
@@ -687,5 +693,81 @@ func TestMihomoInPlaceRound2Regressions(t *testing.T) {
 	tgt := ECHSpliceTarget{AddrType: ECHAtypDomain, Domain: "www.example.com", Port: 443}
 	if _, err := MaskECHClientHelloSession(ch, priv.PublicKey(), []byte("short-salt"), "cover.example.com", tgt, [16]byte{}, time.Now()); err == nil {
 		t.Fatal("expected MaskECHClientHelloSession to reject non-32-byte salt")
+	}
+}
+
+func TestMaskECHCompactOrigECHMihomo(t *testing.T) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "mihomo-compact-ech-secret"
+	coverSNI := "www.apple.com"
+	wantUUID := [16]byte{0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+	now := time.Now().Truncate(time.Second)
+
+	for idx, gLen := range chromeGREASEPayloadLens {
+		origECH := make([]byte, echExtHeaderLen+gLen)
+		origECH[0] = echTypeOuter
+		binary.BigEndian.PutUint16(origECH[1:3], echKDFHKDFSHA256)
+		binary.BigEndian.PutUint16(origECH[3:5], echAEADAES128GCM)
+		origECH[5] = byte(0x20 + idx)
+		binary.BigEndian.PutUint16(origECH[6:8], 32)
+		_, _ = rand.Read(origECH[8:40])
+		binary.BigEndian.PutUint16(origECH[40:42], uint16(gLen))
+		_, _ = rand.Read(origECH[echExtHeaderLen:])
+
+		chRaw := buildTestECHClientHello("www.google.com", true, echTLSExtension{typ: echExtEncryptedCH, data: origECH})
+		masked, err := MaskECHClientHello(chRaw, priv.PublicKey(), secret, coverSNI,
+			ECHSpliceTarget{AddrType: ECHAtypDomain, Domain: "www.google.com", Port: 443}, wantUUID, now)
+		if err != nil {
+			t.Fatalf("MaskECHClientHello (GREASE %d): %v", gLen, err)
+		}
+		parsed, err := parseECHClientHello(masked)
+		if err != nil {
+			t.Fatalf("parse masked: %v", err)
+		}
+		ext := parsed.extensions[parsed.echExtIdx].data
+		pLen := int(binary.BigEndian.Uint16(ext[40:42]))
+		if pLen < 144 || (pLen-16)%32 != 0 {
+			t.Fatalf("RFC 9849 payload length %d not aligned", pLen)
+		}
+		_, echDataOffset, err := parsed.serializeWithECHOffset()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ephPub, err := ecdh.X25519().NewPublicKey(ext[8:40])
+		if err != nil {
+			t.Fatal(err)
+		}
+		shared, err := priv.ECDH(ephPub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		salt := DeriveECHSpliceSalt(secret)
+		ctr, macKey, err := deriveECHEtM(shared, salt[:], ext[8:40], priv.PublicKey().Bytes(), ext[5])
+		if err != nil {
+			t.Fatal(err)
+		}
+		aad, err := buildECHOuterAAD(masked, echDataOffset, pLen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pt, err := openECHPayloadEtM(ctr, macKey, aad, ext[42:42+pLen], nil)
+		if err != nil {
+			t.Fatalf("EtM open failed: %v", err)
+		}
+		wantFlags := echFlagHasOrigECH | echFlagCompactOrigECH | echFlagSNIMatchesTarget | echFlagDefaultPort443 | echFlagTokenizedDomain
+		if (pt[0] & wantFlags) != wantFlags {
+			t.Fatalf("expected flags 0x%02x set in Wire v4 plaintext, got ver_flags=0x%02x", wantFlags, pt[0])
+		}
+		dLen := int(pt[7])
+		compPos := 8 + dLen + 1 // +1 for rawSNIIdx (SNIMatchesTarget omits origSNI, DefaultPort443 omits port)
+		if pt[compPos] != byte(idx) || pt[compPos+1] != origECH[5] {
+			t.Fatalf("compact origECH header mismatch: got code=%d cfg=%d want code=%d cfg=%d", pt[compPos], pt[compPos+1], idx, origECH[5])
+		}
+		if !bytes.Equal(pt[compPos+2:compPos+34], origECH[8:40]) || !bytes.Equal(pt[compPos+34:compPos+34+gLen], origECH[echExtHeaderLen:]) {
+			t.Fatalf("compact origECH enc/payload mismatch for GREASE %d", gLen)
+		}
 	}
 }

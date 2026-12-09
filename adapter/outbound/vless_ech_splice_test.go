@@ -8,6 +8,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	gotls "crypto/tls"
@@ -38,9 +39,11 @@ type mockFakeIPEnhancer struct {
 	prefix netip.Prefix
 }
 
-func (m *mockFakeIPEnhancer) FakeIPEnabled() bool                    { return m.fakeIP }
-func (m *mockFakeIPEnhancer) MappingEnabled() bool                   { return m.fakeIP }
-func (m *mockFakeIPEnhancer) IsFakeIP(ip netip.Addr) bool            { return m.fakeIP && m.prefix.Contains(ip.Unmap()) }
+func (m *mockFakeIPEnhancer) FakeIPEnabled() bool  { return m.fakeIP }
+func (m *mockFakeIPEnhancer) MappingEnabled() bool { return m.fakeIP }
+func (m *mockFakeIPEnhancer) IsFakeIP(ip netip.Addr) bool {
+	return m.fakeIP && m.prefix.Contains(ip.Unmap())
+}
 func (m *mockFakeIPEnhancer) IsFakeBroadcastIP(ip netip.Addr) bool   { return false }
 func (m *mockFakeIPEnhancer) IsExistFakeIP(ip netip.Addr) bool       { return m.IsFakeIP(ip) }
 func (m *mockFakeIPEnhancer) FindHostByIP(netip.Addr) (string, bool) { return "", false }
@@ -144,24 +147,33 @@ func verifyOuterECHExtension(t *testing.T, rec []byte, priv *ecdh.PrivateKey, se
 				t.Fatal(err)
 			}
 			salt := tlsC.DeriveECHSpliceSalt(secret)
-			info := make([]byte, 0, 31+32+32+1)
-			info = append(info, "xray-reality-ech-splice-v3-aead"...)
+			info := make([]byte, 0, 30+32+32+1)
+			info = append(info, "xray-reality-ech-splice-v4-etm"...)
 			info = append(info, data[8:40]...)
 			info = append(info, priv.PublicKey().Bytes()...)
 			info = append(info, data[5])
 			r := hkdf.New(sha256.New, shared, salt[:], info)
-			var km [28]byte
+			var km [64]byte
 			if _, err := io.ReadFull(r, km[:]); err != nil {
 				t.Fatal(err)
 			}
-			block, _ := aes.NewCipher(km[:16])
-			gcm, _ := cipher.NewGCM(block)
 			aad := append([]byte(nil), rec...)
 			for i := dataOffset + 42; i < dataOffset+42+pLen; i++ {
 				aad[i] = 0
 			}
-			if _, err := gcm.Open(nil, km[16:28], data[42:42+pLen], aad); err != nil {
-				t.Fatalf("failed to decrypt outer Wire v3 ECH payload: %v", err)
+			ct := data[42 : 42+pLen-8]
+			tag := data[42+pLen-8 : 42+pLen]
+			mac := hmac.New(sha256.New, km[32:64])
+			mac.Write(aad)
+			mac.Write(ct)
+			if !hmac.Equal(tag, mac.Sum(nil)[:8]) {
+				t.Fatalf("failed to authenticate outer Wire v4 ECH EtM payload")
+			}
+			block, _ := aes.NewCipher(km[:16])
+			pt := make([]byte, len(ct))
+			cipher.NewCTR(block, km[16:32]).XORKeyStream(pt, ct)
+			if (pt[0] & 0xc0) != 0x40 {
+				t.Fatalf("unexpected Wire v4 version byte 0x%02x", pt[0])
 			}
 			return
 		}
