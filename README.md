@@ -102,17 +102,9 @@ This software is released under the GPL-3.0 license.
 
 ## Fork 日志
 
-- **上游仓库**：[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)（`Alpha`）
-- **最近同步**：2026-12-09（已包含上游 `Alpha` @ `8800161` 全部提交）
+基于 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)（`Alpha`），相比上游新增内容：
 
-### 变更记录（`Alpha` 分支）
-
-- **2026-12-09**（`3ca8e06`）：ECH-Splice 客户端升级至紧凑 Wire v4（EtM 8B tag、2B short ID、域名分词与 GREASE bucket 对齐）。
-- **2026-12-08**（`6d7a2d0`）：ECH-Splice 客户端升级至紧凑 Wire v3（4B 时间戳、SNI 去重、VLESS UUID）。
-- **2026-12-08**（`a2b2a06`, `e9f4147`）：`sing-quic` replace 指向 `github.com/jadrens/sing-quic`，补充 Hysteria2 0-RTT 拒绝恢复与禁用 UDP 测试。
-- **2026-12-08**（`f6091eb`）：Hysteria2 新增可选 `enable-zero-rtt` 客户端开关。
-- **2026-12-08**（`26516c4`, `e520b70`）：VLESS + ECH-Splice 支持 0-RTT 原地 REALITY TLS 1.3 + Vision 升级，并加固 Vision 分帧与错误处理。
-- **2026-12-07**（`a65a357`, `77be8be`, `7a092a2`, `ba712b7`, `516e7d0`, `c2d0e24`）：新增可选 REALITY ECH-Splice 客户端（`reality-opts.enable-ech-splice`、FakeIP/PSK 防护、TLS 1.2 回退、熔断器与零拷贝 relay），并优化 UDP/XUDP、Vision 与 REALITY TLS 性能。
-- **2026-12-07**（`57cc0d9`, `3f7c717`）：新增兼容 Xray 的 VLESS Vision Seed 分段填充及可配置前缀整形方案。
-- **2026-12-02**（`bf2cdbe`）：修复 XTLS Vision 在内层 TLS 1.3 record 边界切换直写的时机。
-- **2026-11-03 ~ 2026-11-08**（`020ec29`, `47a7633`）：保留本地 fork 改动（TUN 配置、Android listener 与文档调整）及托管适配。
+- **REALITY ECH-Splice 客户端**（`reality-opts.enable-ech-splice`）：支持 Wire v4 紧凑协议（EtM 8B tag、2B short ID、域名分词、GREASE bucket 对齐）、VLESS 0-RTT 原地 REALITY TLS 1.3 + Vision 升级、FakeIP/PSK 防护、TLS 1.2 回退、熔断器与零拷贝 relay。
+- **VLESS / XTLS Vision 增强**：新增兼容 Xray 的 Vision Seed 分段填充与可配置前缀整形，修复内层 TLS 1.3 record 边界直写切换时机，优化 Vision 解包与 `close_notify`。
+- **Hysteria2 0-RTT**：新增可选 `enable-zero-rtt` 客户端开关（配合 `github.com/jadrens/sing-quic`），支持 0-RTT 拒绝自动恢复。
+- **性能与本地适配**：UDP deadline / XUDP 与 REALITY TLS 性能优化，以及本地 TUN 配置与 Android listener 适配。
