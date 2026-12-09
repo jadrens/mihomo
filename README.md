@@ -116,10 +116,9 @@ print(type(data_from_json))
 
 ## Fork 日志
 
-- **上游仓库**：[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)（`main` / `Meta` / `Alpha`）
-- **最近同步**：2026-12-09（`main` @ `008b91b`、`Alpha` @ `8800161` 均已与上游同步）
+基于 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)，定制功能位于 [`Alpha`](https://github.com/jadrens/mihomo/tree/Alpha) 分支（`main` / `Meta` 与上游保持一致），相比上游新增内容：
 
-### 分支说明
-
-- `main` / `Meta`：与上游保持同步，无功能改动。
-- `Alpha`：主要定制分支，包含 REALITY ECH-Splice（Wire v4 / 0-RTT 原地升级）、VLESS Vision Seed 填充与前缀整形、XTLS Vision TLS 1.3 边界修复、Hysteria2 0-RTT（配合 `jadrens/sing-quic`）以及本地 TUN/Android 适配；完整变更记录见 [`Alpha` 分支 README](https://github.com/jadrens/mihomo/blob/Alpha/README.md#fork-%E6%97%A5%E5%BF%97)。
+- **REALITY ECH-Splice 客户端**（`reality-opts.enable-ech-splice`）：Wire v4 紧凑协议、VLESS 0-RTT 原地 REALITY TLS 1.3 + Vision 升级、FakeIP/PSK 防护、TLS 1.2 回退与熔断器。
+- **VLESS / XTLS Vision 增强**：兼容 Xray 的 Vision Seed 分段填充、可配置前缀整形、内层 TLS 1.3 record 边界直写切换修复。
+- **Hysteria2 0-RTT**：可选 `enable-zero-rtt` 客户端开关（配合 `github.com/jadrens/sing-quic`）。
+- **性能与本地适配**：UDP/XUDP 与 REALITY TLS 性能优化，以及本地 TUN / Android listener 适配。
