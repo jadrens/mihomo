@@ -113,3 +113,13 @@ data_from_json = StarrailInfoParsed.parse_raw(json_data)
 print(type(data_from_pickle))
 print(type(data_from_json))
 ```
+
+## Fork 日志
+
+- **上游仓库**：[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)（`main` / `Meta` / `Alpha`）
+- **最近同步**：2026-12-09（`main` @ `008b91b`、`Alpha` @ `8800161` 均已与上游同步）
+
+### 分支说明
+
+- `main` / `Meta`：与上游保持同步，无功能改动。
+- `Alpha`：主要定制分支，包含 REALITY ECH-Splice（Wire v4 / 0-RTT 原地升级）、VLESS Vision Seed 填充与前缀整形、XTLS Vision TLS 1.3 边界修复、Hysteria2 0-RTT（配合 `jadrens/sing-quic`）以及本地 TUN/Android 适配；完整变更记录见 [`Alpha` 分支 README](https://github.com/jadrens/mihomo/blob/Alpha/README.md#fork-%E6%97%A5%E5%BF%97)。
