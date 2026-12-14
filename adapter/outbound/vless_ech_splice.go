@@ -353,7 +353,11 @@ func (t *postSHTracker) onTeardown(now time.Time) bool {
 		return false
 	}
 	t.settled = true
-	return t.shDelivered && t.uplinkBytes > 0 && t.appRecords <= 1 && t.uplinkBytes <= 128 && now.Sub(t.splicedAt) < 5*time.Second
+	// A complete TLS 1.3 Client Finished record is at least 58B (64B with CCS).
+	// Clean preconnect/short-handshake sockets that finished TLS and closed idle
+	// must not trip the circuit breaker; only abort before a complete Client
+	// Finished (uplinkBytes < 40) counts as an early teardown failure.
+	return t.shDelivered && t.uplinkBytes > 0 && t.appRecords <= 1 && t.uplinkBytes < 40 && now.Sub(t.splicedAt) < 5*time.Second
 }
 
 func isValidECHCoverSNI(coverSNI string) bool {

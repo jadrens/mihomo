@@ -769,7 +769,7 @@ func TestMihomoECHSpliceRegressions(t *testing.T) {
 
 	finOnly := append([]byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01, 0x17, 0x03, 0x03, 0x00, 69}, make([]byte, 69)...)
 	for i := 0; i < 2; i++ {
-		scT := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "td-cb.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
+		scT := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "td-clean.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
 		scT.mu.Lock()
 		scT.pendingRead = []byte{0x01}
 		scT.postSH.splicedAt = time.Now()
@@ -782,8 +782,28 @@ func TestMihomoECHSpliceRegressions(t *testing.T) {
 		_ = scT.Close()
 		_ = t2.Close()
 	}
+	if v.echCB.isOpen(time.Now()) {
+		t.Fatal("clean TLS 1.3 Finished-only preconnect teardown must NOT open circuit breaker")
+	}
+
+	// Incomplete post-SH teardown before Client Finished (<40B uplink, e.g. CCS-only abort) trips circuit breaker.
+	ccsOnly := []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}
+	for i := 0; i < 2; i++ {
+		scT := newECHSpliceConn(v, &C.Metadata{NetWork: C.TCP, Host: "td-cb.test", DstPort: 443}, tlsC.ECHSpliceTarget{}, echNonTLS13Key{}, "cover.example.com")
+		scT.mu.Lock()
+		scT.pendingRead = []byte{0x01}
+		scT.postSH.splicedAt = time.Now()
+		scT.mu.Unlock()
+		t1, t2 := net.Pipe()
+		go func() { _, _ = io.Copy(io.Discard, t2) }()
+		scT.finishInit(t1, echModeSpliced, nil)
+		_, _ = scT.Read(make([]byte, 1))
+		_, _ = scT.Write(ccsOnly)
+		_ = scT.Close()
+		_ = t2.Close()
+	}
 	if !v.echCB.isOpen(time.Now()) {
-		t.Fatal("expected circuit breaker to open after 2 early post-SH teardowns")
+		t.Fatal("expected circuit breaker to open after 2 incomplete post-SH teardowns (<40B)")
 	}
 	v.echCB.recordSuccess()
 
